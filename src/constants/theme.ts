@@ -1,26 +1,33 @@
-/**
- * Below are the colors that are used in the app. The colors are defined in the light and dark mode.
- * There are many other ways to style your app. For example, [Nativewind](https://www.nativewind.dev/), [Tamagui](https://tamagui.dev/), [unistyles](https://unistyl.es/), etc.
- */
-
+/*
+  THEME: all of Housemood's colors, fonts, and spacing in ONE place.
+  Every screen pulls its colors from here, so changing the design later
+  means editing only this file.
+  Colors.light = light mode, Colors.dark = dark mode.
+*/
 import '@/global.css';
 
 import { Platform } from 'react-native';
 
 export const Colors = {
   light: {
-    text: '#000000',
-    background: '#ffffff',
-    backgroundElement: '#F0F0F3',
-    backgroundSelected: '#E0E1E6',
-    textSecondary: '#60646C',
+    text: '#2B1D14', // deep brown, main text
+    background: '#FBF6F0', // warm cream, screen background
+    backgroundElement: '#F2E8DC', // cards and boxes
+    backgroundSelected: '#E8D8C6', // a pressed or selected card
+    textSecondary: '#7A6555', // softer text for details
+    accent: '#D9734E', // Housemood clay orange: buttons, selected tab
+    success: '#6B9A5B', // sage green: chore done
+    danger: '#C8553D', // red: urgent
   },
   dark: {
-    text: '#ffffff',
-    background: '#000000',
-    backgroundElement: '#212225',
-    backgroundSelected: '#2E3135',
-    textSecondary: '#B0B4BA',
+    text: '#F6EDE4',
+    background: '#1C1410', // dark chocolate
+    backgroundElement: '#2A1F19',
+    backgroundSelected: '#3A2B22',
+    textSecondary: '#BCA897',
+    accent: '#EE8D62',
+    success: '#8DB97C',
+    danger: '#E0735B',
   },
 } as const;
 
