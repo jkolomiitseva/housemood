@@ -162,3 +162,126 @@ begin
   return found_id;
 end;
 $$;
+
+-- =====================================================================
+-- PART C: safer invite codes (added Nov 27)
+-- - Codes now use 6 characters from a 32-letter alphabet with no look-alikes
+--   (no 0/O or 1/I), picked with a secure random generator.
+-- - Every code expires after 7 days.
+-- - share_invite_code() gives a member a working code to share, and makes
+--   a fresh one if the old one expired (or is about to).
+-- - join_household() refuses expired codes and blocks guessing:
+--   max 10 wrong tries per person per hour.
+-- =====================================================================
+
+-- 1. Make a new random code like "K7QX2M".
+create function public.new_invite_code()
+returns text
+language plpgsql
+volatile
+set search_path = ''
+as $$
+declare
+  alphabet text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  random_bytes bytea := uuid_send(gen_random_uuid());
+  result text := '';
+begin
+  for i in 0..5 loop
+    result := result || substr(alphabet, (get_byte(random_bytes, i) % 32) + 1, 1);
+  end loop;
+  return result;
+end;
+$$;
+
+-- 2. Codes expire 7 days after they are made.
+alter table public.households
+  add column invite_expires_at timestamptz not null default now() + interval '7 days';
+alter table public.households
+  alter column invite_code set default public.new_invite_code();
+
+-- 3. Remember wrong code attempts, to stop people guessing codes.
+create table public.join_attempts (
+  user_id uuid not null default auth.uid(),
+  tried_at timestamptz not null default now()
+);
+alter table public.join_attempts enable row level security;
+-- (No policies: the app can't read or change this table directly.
+--  Only the join_household function below uses it.)
+
+-- 4. Get a working code to share (makes a fresh one if needed).
+create function public.share_invite_code(hid uuid)
+returns text
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  h public.households;
+begin
+  if not public.is_household_member(hid) then
+    raise exception 'You are not in this household';
+  end if;
+
+  select * into h from public.households where id = hid;
+
+  -- Still valid for at least 1 more day? Share the same code.
+  if h.invite_expires_at > now() + interval '1 day' then
+    return h.invite_code;
+  end if;
+
+  -- Otherwise make a new one (try again in the rare case it's already taken).
+  loop
+    begin
+      update public.households
+      set invite_code = public.new_invite_code(),
+          invite_expires_at = now() + interval '7 days'
+      where id = hid
+      returning invite_code into h.invite_code;
+      return h.invite_code;
+    exception when unique_violation then
+      -- picked a code that exists already, loop and pick another
+    end;
+  end loop;
+end;
+$$;
+
+-- 5. JOIN, now with expiry + anti-guessing.
+--    Returns the household id, or null if the code didn't work.
+--    (We return null instead of an error so the failed try is saved.)
+create or replace function public.join_household(code text)
+returns uuid
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  found_id uuid;
+  recent_fails int;
+begin
+  if auth.uid() is null then
+    raise exception 'You need to be signed in';
+  end if;
+
+  select count(*) into recent_fails
+  from public.join_attempts
+  where user_id = auth.uid() and tried_at > now() - interval '1 hour';
+
+  if recent_fails >= 10 then
+    raise exception 'Too many tries. Please wait an hour and try again.';
+  end if;
+
+  select id into found_id
+  from public.households
+  where invite_code = upper(trim(code))
+    and invite_expires_at > now();
+
+  if found_id is null then
+    insert into public.join_attempts (user_id) values (auth.uid());
+    return null;
+  end if;
+
+  insert into public.household_members (household_id, user_id)
+  values (found_id, auth.uid())
+  on conflict do nothing;
+
+  return found_id;
+end;
+$$;

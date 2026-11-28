@@ -38,12 +38,28 @@ export function HouseholdSetupScreen({ onDone }: Props) {
   async function handleSubmit() {
     setBusy(true);
     // .rpc() runs one of the SQL functions we wrote in schema.sql.
-    const { error } = isCreate
+    const { data, error } = isCreate
       ? await supabase.rpc('create_household', { household_name: text.trim() })
       : await supabase.rpc('join_household', { code: text.trim() });
     setBusy(false);
     if (error) return Alert.alert('Oops', error.message);
+    // join_household gives back nothing (null) when the code is wrong or expired.
+    if (!data) {
+      return Alert.alert(
+        "That code didn't work",
+        'It may be mistyped or expired. Ask your roommate to send a fresh one.',
+      );
+    }
     onDone();
+  }
+
+  // When joining, people often paste the whole invite message.
+  // This finds the 6-character code inside it, so pasting just works.
+  function handleChange(value: string) {
+    if (isCreate) return setText(value);
+    const match = value.match(/code\s+([A-Z0-9]{6})/i);
+    const code = (match ? match[1] : value).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    setText(code.slice(0, 6));
   }
 
   function switchMode() {
@@ -76,9 +92,9 @@ export function HouseholdSetupScreen({ onDone }: Props) {
             placeholderTextColor={theme.textSecondary}
             autoCapitalize={isCreate ? 'words' : 'characters'}
             autoCorrect={false}
-            maxLength={isCreate ? 40 : 6}
+            maxLength={isCreate ? 40 : undefined}
             value={text}
-            onChangeText={setText}
+            onChangeText={handleChange}
           />
 
           <Pressable

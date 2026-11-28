@@ -1,14 +1,16 @@
 /*
   PROFILE SCREEN (fourth tab), Instagram-style.
   Shows your avatar (your initials for now), your name and email,
-  your household with its invite code + a Share button, and Sign out.
+  your household with an "Invite roommates" button, and Sign out.
+  The invite code is NOT shown on screen (so nobody can read it over your
+  shoulder). Tapping the button gets a fresh, working code and opens Share.
   Later: real profile photo + a gear that opens Settings.
   - useSession() tells us who is signed in.
   - useHousehold() tells us which household you're in.
   - We read your name from the "profiles" table in Supabase.
 */
 import { useEffect, useState } from 'react';
-import { Pressable, Share, StyleSheet, View } from 'react-native';
+import { Alert, Pressable, Share, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ThemedText } from '@/components/themed-text';
@@ -45,11 +47,16 @@ export default function ProfileScreen() {
       .slice(0, 2)
       .join('') || '?';
 
-  // Opens the phone's share sheet (Messages, WhatsApp, Instagram...).
-  function shareInvite() {
+  // Ask the database for a working invite code (it makes a fresh one if the
+  // old one expired), then open the phone's share sheet (Messages, WhatsApp...).
+  async function shareInvite() {
     if (!household) return;
+    const { data: code, error } = await supabase.rpc('share_invite_code', {
+      hid: household.id,
+    });
+    if (error) return Alert.alert('Oops', error.message);
     Share.share({
-      message: `Join our home "${household.name}" on Housemood! Use invite code: ${household.invite_code}`,
+      message: `Join our home "${household.name}" on Housemood! Use invite code ${code} (works for 7 days).`,
     });
   }
 
@@ -70,9 +77,6 @@ export default function ProfileScreen() {
               YOUR HOUSEHOLD
             </ThemedText>
             <ThemedText type="smallBold">{household.name}</ThemedText>
-            <ThemedText style={[styles.code, { color: theme.accent }]}>
-              {household.invite_code}
-            </ThemedText>
             <Pressable
               style={[styles.button, { backgroundColor: theme.accent }]}
               onPress={shareInvite}>
@@ -104,7 +108,6 @@ const styles = StyleSheet.create({
   },
   avatarText: { color: '#fff', fontSize: 36, lineHeight: 44, fontWeight: 700 },
   card: { borderRadius: Spacing.three, padding: Spacing.three, gap: Spacing.two },
-  code: { fontSize: 28, lineHeight: 36, fontWeight: 700, letterSpacing: 6 },
   button: { borderRadius: Spacing.three, paddingVertical: 14, alignItems: 'center' },
   buttonText: { color: '#fff', fontWeight: 700 },
 });
