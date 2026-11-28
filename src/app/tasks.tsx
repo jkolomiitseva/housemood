@@ -1,31 +1,159 @@
 /*
-  TASKS SCREEN (second tab).
-  Later it will hold chores and the shared shopping list, with a toggle at the top.
-  Same structure as the Today screen: a box, a notch-safe box, and a title.
+  Tasks tab: the household's chore list.
+  Shows every chore in your home, to-do first (urgent and soonest due on top),
+  then the done ones. Tap the circle to mark a chore done (tap again to undo),
+  long-press a chore to delete it, pull down to refresh, and tap + to open
+  the "New chore" sheet. Later the shopping list lives here too, behind a toggle.
 */
-import { StyleSheet } from 'react-native';
+import { SymbolView } from 'expo-symbols';
+import { useState } from 'react';
+import { Alert, FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { AddChoreSheet } from '@/components/add-chore-sheet';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Spacing } from '@/constants/theme';
+import { type Chore, useChores } from '@/hooks/use-chores';
+import { useTheme } from '@/hooks/use-theme';
+import { friendlyDue } from '@/lib/dates';
 
 export default function TasksScreen() {
+  const theme = useTheme();
+  const { chores, roommates, loading, reload, addChore, toggleDone, deleteChore } = useChores();
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  // 1. user_id -> first name, so a row can say "Alex"
+  function nameOf(userId: string | null) {
+    if (!userId) return 'Anyone';
+    const person = roommates.find((r) => r.user_id === userId);
+    return person?.display_name.split(' ')[0] || 'Roommate';
+  }
+
+  // 2. pull down to refresh
+  async function handleRefresh() {
+    setRefreshing(true);
+    await reload();
+    setRefreshing(false);
+  }
+
+  // 3. long-press -> "Delete this chore?"
+  function confirmDelete(chore: Chore) {
+    Alert.alert(`Delete "${chore.title}"?`, 'This removes it for everyone.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: () => deleteChore(chore.id) },
+    ]);
+  }
+
+  // 4. one chore row
+  function renderChore({ item }: { item: Chore }) {
+    const done = !!item.done_at;
+    const due = item.due_date ? friendlyDue(item.due_date) : null;
+    const details = [nameOf(item.assigned_to), due].filter(Boolean).join(' · ');
+
+    return (
+      <Pressable
+        onLongPress={() => confirmDelete(item)}
+        style={[styles.row, { backgroundColor: theme.backgroundElement, opacity: done ? 0.55 : 1 }]}>
+        <Pressable onPress={() => toggleDone(item)} hitSlop={10}>
+          <SymbolView
+            name={done ? 'checkmark.circle.fill' : 'circle'}
+            size={28}
+            tintColor={done ? theme.success : theme.textSecondary}
+          />
+        </Pressable>
+
+        <View style={styles.rowText}>
+          <ThemedText style={done ? styles.doneTitle : undefined}>{item.title}</ThemedText>
+          <ThemedText
+            type="small"
+            style={{ color: due === 'Overdue' && !done ? theme.danger : theme.textSecondary }}>
+            {details}
+          </ThemedText>
+        </View>
+
+        {item.urgency === 'urgent' && !done && (
+          <View style={[styles.badge, { backgroundColor: theme.danger }]}>
+            <ThemedText type="smallBold" style={styles.badgeText}>Urgent</ThemedText>
+          </View>
+        )}
+      </Pressable>
+    );
+  }
+
+  // 5. the screen
   return (
     <ThemedView style={styles.container}>
-      <SafeAreaView style={styles.safeArea}>
-        <ThemedText type="subtitle">Tasks</ThemedText>
+      <SafeAreaView style={styles.safeArea} edges={['top']}>
+        <View style={styles.header}>
+          <ThemedText type="subtitle">Tasks</ThemedText>
+          <Pressable
+            onPress={() => setSheetOpen(true)}
+            style={[styles.addButton, { backgroundColor: theme.accent }]}
+            hitSlop={8}>
+            <SymbolView name="plus" size={20} weight="bold" tintColor="#fff" />
+          </Pressable>
+        </View>
+
+        <FlatList
+          data={chores}
+          keyExtractor={(c) => c.id}
+          renderItem={renderChore}
+          contentContainerStyle={styles.list}
+          refreshing={refreshing}
+          onRefresh={handleRefresh}
+          ListEmptyComponent={
+            loading ? undefined : (
+              <View style={styles.empty}>
+                <ThemedText type="smallBold">No chores yet</ThemedText>
+                <ThemedText themeColor="textSecondary" style={styles.emptyText}>
+                  Tap + to add the first one. Dishes, trash, bathroom...
+                </ThemedText>
+              </View>
+            )
+          }
+        />
       </SafeAreaView>
+
+      <AddChoreSheet
+        visible={sheetOpen}
+        roommates={roommates}
+        onClose={() => setSheetOpen(false)}
+        onAdd={addChore}
+      />
     </ThemedView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
+  container: { flex: 1 },
+  safeArea: { flex: 1, paddingHorizontal: Spacing.four },
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: Spacing.three,
   },
-  safeArea: {
-    flex: 1,
-    paddingHorizontal: Spacing.four,
+  addButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
+  list: { gap: Spacing.two, paddingBottom: Spacing.six },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.three,
+    padding: Spacing.three,
+    borderRadius: Spacing.three,
+  },
+  rowText: { flex: 1 },
+  doneTitle: { textDecorationLine: 'line-through' },
+  badge: { paddingHorizontal: Spacing.two, paddingVertical: 2, borderRadius: 999 },
+  badgeText: { color: '#fff', fontSize: 12, lineHeight: 16 },
+  empty: { alignItems: 'center', marginTop: Spacing.six, gap: Spacing.one },
+  emptyText: { textAlign: 'center' },
 });

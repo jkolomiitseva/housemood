@@ -453,3 +453,78 @@ begin
   end if;
 end;
 $$;
+
+-- =====================================================================
+-- PART E: chores (added Nov 28)
+-- A chore belongs to one household. Anyone in the household can see,
+-- add, edit, complete or delete its chores. Nobody else can.
+-- =====================================================================
+
+-- 1. the chores table
+create table public.chores (
+  id uuid primary key default gen_random_uuid(),
+  household_id uuid not null references public.households (id) on delete cascade,
+  title text not null check (char_length(trim(title)) between 1 and 80),
+  description text not null default '' check (char_length(description) <= 500),
+  assigned_to uuid references auth.users (id) on delete set null,  -- empty = anyone
+  urgency text not null default 'normal' check (urgency in ('low', 'normal', 'urgent')),
+  due_date date,                                                   -- empty = no deadline
+  points int not null default 1 check (points between 1 and 5),    -- for the fairness score later
+  done_at timestamptz,                                             -- empty = not done yet
+  done_by uuid references auth.users (id) on delete set null,
+  created_by uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+-- 2. fast lookups by household
+create index chores_household_idx on public.chores (household_id);
+
+-- 3. security: only roommates in that household can touch its chores,
+--    and you can only assign a chore to someone who lives there too
+alter table public.chores enable row level security;
+
+create policy "Roommates can see chores" on public.chores
+  for select to authenticated
+  using (public.is_household_member(household_id));
+
+create policy "Roommates can add chores" on public.chores
+  for insert to authenticated
+  with check (
+    public.is_household_member(household_id)
+    and created_by = auth.uid()
+    and (assigned_to is null or exists (
+      select 1 from public.household_members m
+      where m.household_id = chores.household_id and m.user_id = chores.assigned_to
+    ))
+  );
+
+create policy "Roommates can edit chores" on public.chores
+  for update to authenticated
+  using (public.is_household_member(household_id))
+  with check (
+    public.is_household_member(household_id)
+    and (assigned_to is null or exists (
+      select 1 from public.household_members m
+      where m.household_id = chores.household_id and m.user_id = chores.assigned_to
+    ))
+  );
+
+create policy "Roommates can delete chores" on public.chores
+  for delete to authenticated
+  using (public.is_household_member(household_id));
+
+-- 4. list the people in my household (for the "who does it?" picker)
+create function public.household_roommates()
+returns table (user_id uuid, display_name text)
+language sql
+security definer set search_path = ''
+stable
+as $$
+  select m.user_id, p.display_name
+  from public.household_members m
+  join public.profiles p on p.id = m.user_id
+  where m.household_id in (
+    select household_id from public.household_members where user_id = auth.uid()
+  )
+  order by p.display_name;
+$$;
