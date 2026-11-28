@@ -531,3 +531,47 @@ $$;
 
 -- PART F: live updates for chores (added Nov 28)
 alter publication supabase_realtime add table public.chores;
+
+-- =====================================================================
+-- PART G: shopping list (added Nov 28)
+-- One shared list per household. Anyone in the household can add items,
+-- tick them off as bought, and clear them. Nobody else can see the list.
+-- =====================================================================
+ 
+-- 1. the shopping_items table
+create table public.shopping_items (
+  id uuid primary key default gen_random_uuid(),
+  household_id uuid not null references public.households (id) on delete cascade,
+  name text not null check (char_length(trim(name)) between 1 and 80),
+  bought_at timestamptz,                                           -- empty = still need it
+  bought_by uuid references auth.users (id) on delete set null,
+  added_by uuid default auth.uid() references auth.users (id) on delete set null,
+  created_at timestamptz not null default now()
+);
+ 
+-- 2. fast lookups by household
+create index shopping_items_household_idx on public.shopping_items (household_id);
+ 
+-- 3. security: only people in that household can touch its list
+alter table public.shopping_items enable row level security;
+ 
+create policy "Roommates can see the list" on public.shopping_items
+  for select to authenticated
+  using (public.is_household_member(household_id));
+ 
+create policy "Roommates can add items" on public.shopping_items
+  for insert to authenticated
+  with check (public.is_household_member(household_id) and added_by = auth.uid());
+ 
+create policy "Roommates can tick items" on public.shopping_items
+  for update to authenticated
+  using (public.is_household_member(household_id))
+  with check (public.is_household_member(household_id));
+ 
+create policy "Roommates can remove items" on public.shopping_items
+  for delete to authenticated
+  using (public.is_household_member(household_id));
+ 
+-- 4. live updates, so the list changes on everyone's phone right away
+alter publication supabase_realtime add table public.shopping_items;
+ 

@@ -1,9 +1,11 @@
 /*
-  Tasks tab: the household's chore list.
-  Shows every chore in your home, to-do first (urgent and soonest due on top),
-  then the done ones. Tap the circle to mark a chore done (tap again to undo),
-  tap the chore itself to see/edit it, long-press to delete, pull down to
-  refresh, and tap + to add a new one. Roommates' changes show up live.
+  Tasks tab: the household's chores and shopping list.
+  A "Chores | Shopping" switch at the top picks which one you see.
+  Chores: to-do first (urgent and soonest due on top), then the done ones.
+  Tap the circle to mark a chore done (tap again to undo), tap the chore
+  itself to see/edit it, long-press to delete, pull down to refresh, and
+  tap + to add a new one. Shopping lives in its own component.
+  Roommates' changes show up live on both.
 */
 import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
@@ -11,6 +13,8 @@ import { Alert, FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ChoreSheet } from '@/components/chore-sheet';
+import { SegmentedControl } from '@/components/segmented-control';
+import { ShoppingList } from '@/components/shopping-list';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Spacing } from '@/constants/theme';
@@ -26,6 +30,7 @@ export default function TasksScreen() {
   const [sheet, setSheet] = useState<'new' | Chore | null>(null);
   const editing = sheet !== null && sheet !== 'new' ? sheet : null;
   const [refreshing, setRefreshing] = useState(false);
+  const [tab, setTab] = useState<'chores' | 'shopping'>('chores');
 
   // 1. user_id -> first name, so a row can say "Alex"
   function nameOf(userId: string | null) {
@@ -59,7 +64,10 @@ export default function TasksScreen() {
       <Pressable
         onPress={() => setSheet(item)}
         onLongPress={() => confirmDelete(item)}
-        style={[styles.row, { backgroundColor: theme.backgroundElement, opacity: done ? 0.55 : 1 }]}>
+        style={[
+          styles.row,
+          { backgroundColor: theme.backgroundElement, opacity: done ? 0.55 : 1 },
+        ]}>
         <Pressable onPress={() => toggleDone(item)} hitSlop={10}>
           <SymbolView
             name={done ? 'checkmark.circle.fill' : 'circle'}
@@ -79,7 +87,9 @@ export default function TasksScreen() {
 
         {item.urgency === 'urgent' && !done && (
           <View style={[styles.badge, { backgroundColor: theme.danger }]}>
-            <ThemedText type="smallBold" style={styles.badgeText}>Urgent</ThemedText>
+            <ThemedText type="smallBold" style={styles.badgeText}>
+              Urgent
+            </ThemedText>
           </View>
         )}
       </Pressable>
@@ -92,32 +102,47 @@ export default function TasksScreen() {
       <SafeAreaView style={styles.safeArea} edges={['top']}>
         <View style={styles.header}>
           <ThemedText type="subtitle">Tasks</ThemedText>
-          <Pressable
-            onPress={() => setSheet('new')}
-            style={[styles.addButton, { backgroundColor: theme.accent }]}
-            hitSlop={8}>
-            <SymbolView name="plus" size={20} weight="bold" tintColor="#fff" />
-          </Pressable>
+          {tab === 'chores' && (
+            <Pressable
+              onPress={() => setSheet('new')}
+              style={[styles.addButton, { backgroundColor: theme.accent }]}
+              hitSlop={8}>
+              <SymbolView name="plus" size={20} weight="bold" tintColor="#fff" />
+            </Pressable>
+          )}
         </View>
 
-        <FlatList
-          data={chores}
-          keyExtractor={(c) => c.id}
-          renderItem={renderChore}
-          contentContainerStyle={styles.list}
-          refreshing={refreshing}
-          onRefresh={handleRefresh}
-          ListEmptyComponent={
-            loading ? undefined : (
-              <View style={styles.empty}>
-                <ThemedText type="smallBold">No chores yet</ThemedText>
-                <ThemedText themeColor="textSecondary" style={styles.emptyText}>
-                  Tap + to add the first one. Dishes, trash, bathroom...
-                </ThemedText>
-              </View>
-            )
-          }
+        <SegmentedControl
+          options={[
+            { value: 'chores', label: 'Chores' },
+            { value: 'shopping', label: 'Shopping' },
+          ]}
+          value={tab}
+          onChange={setTab}
         />
+
+        {tab === 'shopping' ? (
+          <ShoppingList nameOf={nameOf} />
+        ) : (
+          <FlatList
+            data={chores}
+            keyExtractor={(c) => c.id}
+            renderItem={renderChore}
+            contentContainerStyle={styles.list}
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+            ListEmptyComponent={
+              loading ? undefined : (
+                <View style={styles.empty}>
+                  <ThemedText type="smallBold">No chores yet</ThemedText>
+                  <ThemedText themeColor="textSecondary" style={styles.emptyText}>
+                    Tap + to add the first one. Dishes, trash, bathroom...
+                  </ThemedText>
+                </View>
+              )
+            }
+          />
+        )}
       </SafeAreaView>
 
       <ChoreSheet
@@ -141,6 +166,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: Spacing.three,
+    minHeight: 40, // same height with or without the + button
   },
   addButton: {
     width: 40,
