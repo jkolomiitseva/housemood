@@ -2,15 +2,15 @@
   Tasks tab: the household's chore list.
   Shows every chore in your home, to-do first (urgent and soonest due on top),
   then the done ones. Tap the circle to mark a chore done (tap again to undo),
-  long-press a chore to delete it, pull down to refresh, and tap + to open
-  the "New chore" sheet. Later the shopping list lives here too, behind a toggle.
+  tap the chore itself to see/edit it, long-press to delete, pull down to
+  refresh, and tap + to add a new one. Roommates' changes show up live.
 */
 import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
 import { Alert, FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { AddChoreSheet } from '@/components/add-chore-sheet';
+import { ChoreSheet } from '@/components/chore-sheet';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Spacing } from '@/constants/theme';
@@ -20,8 +20,11 @@ import { friendlyDue } from '@/lib/dates';
 
 export default function TasksScreen() {
   const theme = useTheme();
-  const { chores, roommates, loading, reload, addChore, toggleDone, deleteChore } = useChores();
-  const [sheetOpen, setSheetOpen] = useState(false);
+  const { chores, roommates, loading, reload, addChore, updateChore, toggleDone, deleteChore } =
+    useChores();
+  // the sheet is open when this isn't null: 'new' = adding, a Chore = editing that one
+  const [sheet, setSheet] = useState<'new' | Chore | null>(null);
+  const editing = sheet !== null && sheet !== 'new' ? sheet : null;
   const [refreshing, setRefreshing] = useState(false);
 
   // 1. user_id -> first name, so a row can say "Alex"
@@ -54,6 +57,7 @@ export default function TasksScreen() {
 
     return (
       <Pressable
+        onPress={() => setSheet(item)}
         onLongPress={() => confirmDelete(item)}
         style={[styles.row, { backgroundColor: theme.backgroundElement, opacity: done ? 0.55 : 1 }]}>
         <Pressable onPress={() => toggleDone(item)} hitSlop={10}>
@@ -89,7 +93,7 @@ export default function TasksScreen() {
         <View style={styles.header}>
           <ThemedText type="subtitle">Tasks</ThemedText>
           <Pressable
-            onPress={() => setSheetOpen(true)}
+            onPress={() => setSheet('new')}
             style={[styles.addButton, { backgroundColor: theme.accent }]}
             hitSlop={8}>
             <SymbolView name="plus" size={20} weight="bold" tintColor="#fff" />
@@ -116,11 +120,14 @@ export default function TasksScreen() {
         />
       </SafeAreaView>
 
-      <AddChoreSheet
-        visible={sheetOpen}
+      <ChoreSheet
+        key={editing?.id ?? 'new'}
+        visible={sheet !== null}
+        chore={editing}
         roommates={roommates}
-        onClose={() => setSheetOpen(false)}
-        onAdd={addChore}
+        onClose={() => setSheet(null)}
+        onSave={(changes) => (editing ? updateChore(editing.id, changes) : addChore(changes))}
+        onDelete={deleteChore}
       />
     </ThemedView>
   );

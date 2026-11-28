@@ -528,3 +528,6 @@ as $$
   )
   order by p.display_name;
 $$;
+
+-- PART F: live updates for chores (added Nov 28)
+alter publication supabase_realtime add table public.chores;

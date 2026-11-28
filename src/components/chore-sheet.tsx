@@ -1,9 +1,11 @@
 /*
-  "New chore" sheet: slides up from the bottom when you tap + on Tasks.
-  You fill in a title (required), an optional note, who does it (or anyone),
-  how urgent it is, when it's due and how much effort it takes. Effort becomes
-  the chore's points (Quick = 1, Medium = 2, Big = 3) for the fairness score.
-  Tapping Add saves it through addChore() from useChores, then closes.
+  Chore sheet: the card that slides up to add a new chore OR view/edit one.
+  - Tap + on Tasks       -> empty form, "New chore", button says Add.
+  - Tap a chore in Tasks -> form filled in with that chore, button says Save,
+                            plus a "Delete chore" button at the bottom.
+  Fields: title (required), note, who (or anyone), urgency, due date, effort.
+  Effort becomes the chore's points (Quick = 1, Medium = 2, Big = 3) for the
+  fairness score later. The parent screen does the actual saving/deleting.
 */
 import { useState } from 'react';
 import {
@@ -21,18 +23,20 @@ import { Chip } from '@/components/chip';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Spacing } from '@/constants/theme';
-import type { NewChore, Roommate, Urgency } from '@/hooks/use-chores';
+import type { Chore, NewChore, Roommate, Urgency } from '@/hooks/use-chores';
 import { useTheme } from '@/hooks/use-theme';
-import { daysFromToday } from '@/lib/dates';
+import { daysFromToday, friendlyDue } from '@/lib/dates';
 
 type Props = {
   visible: boolean;
+  chore: Chore | null; // null = adding a new chore
   roommates: Roommate[];
   onClose: () => void;
-  onAdd: (chore: NewChore) => Promise<unknown>; // returns an error, or null if it worked
+  onSave: (chore: NewChore) => Promise<unknown>; // returns an error, or null if it worked
+  onDelete: (id: string) => void;
 };
 
-// the due date choices: label + how many days from today (null = no date)
+// due date choices: label + days from today (null = no date)
 const dueOptions: { label: string; days: number | null }[] = [
   { label: 'No date', days: null },
   { label: 'Today', days: 0 },
@@ -47,52 +51,73 @@ const effortOptions = [
   { label: 'Big', points: 3 },
 ];
 
-export function AddChoreSheet({ visible, roommates, onClose, onAdd }: Props) {
+export function ChoreSheet({ visible, chore, roommates, onClose, onSave, onDelete }: Props) {
   const theme = useTheme();
+  const isEditing = chore !== null;
 
-  // 1. form state
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [assignedTo, setAssignedTo] = useState<string | null>(null);
-  const [urgency, setUrgency] = useState<Urgency>('normal');
-  const [dueDays, setDueDays] = useState<number | null>(null);
-  const [points, setPoints] = useState(1);
+  // 1. form state, starting from the chore we're editing (or blank for a new one).
+  //    The parent gives this sheet a new "key" per chore, so it starts fresh each time.
+  const [title, setTitle] = useState(chore?.title ?? '');
+  const [description, setDescription] = useState(chore?.description ?? '');
+  const [assignedTo, setAssignedTo] = useState<string | null>(chore?.assigned_to ?? null);
+  const [urgency, setUrgency] = useState<Urgency>(chore?.urgency ?? 'normal');
+  const [dueDate, setDueDate] = useState<string | null>(chore?.due_date ?? null);
+  const [points, setPoints] = useState(chore?.points ?? 1);
   const [busy, setBusy] = useState(false);
 
-  // 2. reset everything so the next chore starts fresh
-  function reset() {
-    setTitle('');
-    setDescription('');
-    setAssignedTo(null);
-    setUrgency('normal');
-    setDueDays(null);
-    setPoints(1);
-  }
-
-  // 3. save
-  async function handleAdd() {
+  // 2. save (add or edit)
+  async function handleSave() {
     setBusy(true);
-    const error = await onAdd({
+    const error = await onSave({
       title: title.trim(),
       description: description.trim(),
       assigned_to: assignedTo,
       urgency,
-      due_date: dueDays === null ? null : daysFromToday(dueDays),
+      due_date: dueDate,
       points,
     });
     setBusy(false);
     if (error) return Alert.alert('Oops', "Couldn't save that chore. Try again?");
-    reset();
+    // a new chore was added: clear the form so the next one starts blank
+    if (!isEditing) {
+      setTitle('');
+      setDescription('');
+      setAssignedTo(null);
+      setUrgency('normal');
+      setDueDate(null);
+      setPoints(1);
+    }
     onClose();
   }
+
+  // 3. delete (only when editing), with an "are you sure?"
+  function handleDelete() {
+    if (!chore) return;
+    Alert.alert(`Delete "${chore.title}"?`, 'This removes it for everyone.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          onDelete(chore.id);
+          onClose();
+        },
+      },
+    ]);
+  }
+
+  // 4. if the chore has a date that isn't one of our chips (like "Fri, Dec 5"),
+  //    show it as its own chip so you can keep it
+  const customDue =
+    dueDate !== null && !dueOptions.some((o) => o.days !== null && daysFromToday(o.days) === dueDate);
 
   const inputStyle = [
     styles.input,
     { backgroundColor: theme.backgroundElement, color: theme.text },
   ];
-  const canAdd = title.trim() !== '' && !busy;
+  const canSave = title.trim() !== '' && !busy;
 
-  // 4. the sheet
+  // 5. the sheet
   return (
     <Modal
       visible={visible}
@@ -100,18 +125,18 @@ export function AddChoreSheet({ visible, roommates, onClose, onAdd }: Props) {
       presentationStyle="pageSheet"
       onRequestClose={onClose}>
       <ThemedView style={styles.container}>
-        {/* top bar: Cancel / New chore / Add */}
+        {/* top bar: Cancel / title / Add or Save */}
         <View style={styles.topBar}>
           <Pressable onPress={onClose} hitSlop={12}>
             <ThemedText themeColor="textSecondary">Cancel</ThemedText>
           </Pressable>
-          <ThemedText type="smallBold">New chore</ThemedText>
-          <Pressable onPress={handleAdd} disabled={!canAdd} hitSlop={12}>
+          <ThemedText type="smallBold">{isEditing ? 'Chore' : 'New chore'}</ThemedText>
+          <Pressable onPress={handleSave} disabled={!canSave} hitSlop={12}>
             {busy ? (
               <ActivityIndicator color={theme.accent} />
             ) : (
-              <ThemedText style={{ color: theme.accent, fontWeight: 700, opacity: canAdd ? 1 : 0.4 }}>
-                Add
+              <ThemedText style={{ color: theme.accent, fontWeight: 700, opacity: canSave ? 1 : 0.4 }}>
+                {isEditing ? 'Save' : 'Add'}
               </ThemedText>
             )}
           </Pressable>
@@ -125,7 +150,7 @@ export function AddChoreSheet({ visible, roommates, onClose, onAdd }: Props) {
             value={title}
             onChangeText={setTitle}
             maxLength={80}
-            autoFocus
+            autoFocus={!isEditing}
           />
           <TextInput
             style={[inputStyle, styles.noteInput]}
@@ -159,14 +184,20 @@ export function AddChoreSheet({ visible, roommates, onClose, onAdd }: Props) {
 
           <ThemedText type="smallBold" themeColor="textSecondary">DUE</ThemedText>
           <View style={styles.chips}>
-            {dueOptions.map((o) => (
-              <Chip
-                key={o.label}
-                label={o.label}
-                selected={dueDays === o.days}
-                onPress={() => setDueDays(o.days)}
-              />
-            ))}
+            {dueOptions.map((o) => {
+              const value = o.days === null ? null : daysFromToday(o.days);
+              return (
+                <Chip
+                  key={o.label}
+                  label={o.label}
+                  selected={dueDate === value}
+                  onPress={() => setDueDate(value)}
+                />
+              );
+            })}
+            {customDue && dueDate && (
+              <Chip label={friendlyDue(dueDate)} selected onPress={() => {}} />
+            )}
           </View>
 
           <ThemedText type="smallBold" themeColor="textSecondary">EFFORT</ThemedText>
@@ -180,6 +211,12 @@ export function AddChoreSheet({ visible, roommates, onClose, onAdd }: Props) {
               />
             ))}
           </View>
+
+          {isEditing && (
+            <Pressable onPress={handleDelete} style={styles.deleteButton}>
+              <ThemedText style={{ color: theme.danger, fontWeight: 700 }}>Delete chore</ThemedText>
+            </Pressable>
+          )}
         </ScrollView>
       </ThemedView>
     </Modal>
@@ -205,4 +242,5 @@ const styles = StyleSheet.create({
   titleInput: { fontSize: 20, fontWeight: 600 },
   noteInput: { minHeight: 80, textAlignVertical: 'top' },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
+  deleteButton: { alignItems: 'center', paddingVertical: Spacing.three, marginTop: Spacing.three },
 });

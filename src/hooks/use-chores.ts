@@ -77,11 +77,33 @@ export function useChores() {
     reload();
   }, [reload]);
 
+
+  // 1b. live updates: when anyone adds, completes or deletes a chore,
+  //     Supabase pings us and we reload, so roommates' changes appear instantly
+  useEffect(() => {
+    if (!householdId) return;
+    const channel = supabase
+      .channel(`chores-${householdId}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chores' }, () => reload())
+      .subscribe();
+    // stop listening when the screen goes away
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [householdId, reload]);
+
   // 2. add a chore
   async function addChore(chore: NewChore) {
     const { error } = await supabase
       .from('chores')
       .insert({ ...chore, household_id: householdId });
+    if (!error) await reload();
+    return error;
+  }
+
+  // 2b. edit a chore (from the chore sheet)
+  async function updateChore(id: string, changes: NewChore) {
+    const { error } = await supabase.from('chores').update(changes).eq('id', id);
     if (!error) await reload();
     return error;
   }
@@ -105,5 +127,5 @@ export function useChores() {
     await supabase.from('chores').delete().eq('id', id);
   }
 
-  return { chores, roommates, loading, reload, addChore, toggleDone, deleteChore };
+    return { chores, roommates, loading, reload, addChore, updateChore, toggleDone, deleteChore };
 }
