@@ -1,12 +1,13 @@
 /*
   PROFILE SCREEN (fourth tab), Instagram-style.
   Shows your avatar (your initials for now), your name and email,
-  your household with an "Invite roommates" button, and Sign out.
+  your household with an "Invite roommates" button, a "Leave household"
+  link (asks "are you sure?" first), and Sign out.
   The invite code is NOT shown on screen (so nobody can read it over your
   shoulder). Tapping the button gets a fresh, working code and opens Share.
   Later: real profile photo + a gear that opens Settings.
   - useSession() tells us who is signed in.
-  - useHousehold() tells us which household you're in.
+  - useHousehold() tells us which household you're in (shared from the layout).
   - We read your name from the "profiles" table in Supabase.
 */
 import { useEffect, useState } from 'react';
@@ -24,7 +25,7 @@ import { supabase } from '@/lib/supabase';
 export default function ProfileScreen() {
   const theme = useTheme();
   const { session } = useSession();
-  const { household } = useHousehold(session?.user.id);
+  const { household, refresh } = useHousehold();
   const [name, setName] = useState('');
 
   useEffect(() => {
@@ -60,6 +61,27 @@ export default function ProfileScreen() {
     });
   }
 
+  // Ask "are you sure?" first, because leaving is a big step.
+  function confirmLeave() {
+    if (!household) return;
+    Alert.alert(
+      `Leave ${household.name}?`,
+      "You'll need a new invite code to come back.",
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Leave',
+          style: 'destructive',
+          onPress: async () => {
+            const { error } = await supabase.rpc('leave_household');
+            if (error) return Alert.alert('Oops', error.message);
+            refresh(); // the layout sees "no household" and shows the setup screen
+          },
+        },
+      ],
+    );
+  }
+
   return (
     <ThemedView style={styles.container}>
       <SafeAreaView style={styles.safeArea}>
@@ -81,6 +103,11 @@ export default function ProfileScreen() {
               style={[styles.button, { backgroundColor: theme.accent }]}
               onPress={shareInvite}>
               <ThemedText style={styles.buttonText}>Invite roommates</ThemedText>
+            </Pressable>
+            <Pressable onPress={confirmLeave} style={styles.leave}>
+              <ThemedText type="small" style={{ color: theme.danger }}>
+                Leave household
+              </ThemedText>
             </Pressable>
           </View>
         )}
@@ -110,4 +137,5 @@ const styles = StyleSheet.create({
   card: { borderRadius: Spacing.three, padding: Spacing.three, gap: Spacing.two },
   button: { borderRadius: Spacing.three, paddingVertical: 14, alignItems: 'center' },
   buttonText: { color: '#fff', fontWeight: 700 },
+  leave: { alignItems: 'center', paddingVertical: Spacing.one },
 });

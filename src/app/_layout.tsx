@@ -5,6 +5,8 @@
   - not signed in                          -> the sign-in screen
   - signed in, but no household yet        -> create or join a household
   - signed in and in a household           -> the tabs
+  HouseholdContext.Provider shares your household with every screen inside it,
+  so when Profile says "I left", this layout notices and switches screens.
 */
 import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
@@ -14,7 +16,7 @@ import { AnimatedSplashOverlay } from '@/components/animated-icon';
 import AppTabs from '@/components/app-tabs';
 import { HouseholdSetupScreen } from '@/components/household-setup-screen';
 import { SignInScreen } from '@/components/sign-in-screen';
-import { useHousehold } from '@/hooks/use-household';
+import { HouseholdContext, useHouseholdLoader } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
 
 SplashScreen.preventAutoHideAsync();
@@ -22,7 +24,7 @@ SplashScreen.preventAutoHideAsync();
 export default function RootLayout() {
   const colorScheme = useColorScheme();
   const { session, loading } = useSession();
-  const household = useHousehold(session?.user.id);
+  const household = useHouseholdLoader(session?.user.id);
 
   // Keep the splash screen up until we know who you are and where you live.
   if (loading || household.loading) return null;
@@ -35,8 +37,10 @@ export default function RootLayout() {
 
   return (
     <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-      <AnimatedSplashOverlay />
-      {screen}
+      <HouseholdContext.Provider value={household}>
+        <AnimatedSplashOverlay />
+        {screen}
+      </HouseholdContext.Provider>
     </ThemeProvider>
   );
 }

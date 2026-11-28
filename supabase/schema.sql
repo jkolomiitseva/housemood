@@ -285,3 +285,171 @@ begin
   return found_id;
 end;
 $$;
+
+-- =====================================================================
+-- PART D: confirm before joining + leaving a household (added Nov 28)
+-- - preview_household(code): shows the household's name and member count
+--   BEFORE you join, so you can check it's the right one.
+-- - One household per person for now: create/join refuse if you're
+--   already in one.
+-- - leave_household(): leave your home. If you were the owner, the
+--   longest-standing roommate becomes the owner. If you were the last
+--   person, the household is deleted.
+-- =====================================================================
+
+-- 1. Small helper: is the signed-in person already in a household?
+create function public.in_any_household()
+returns boolean
+language sql
+security definer set search_path = ''
+stable
+as $$
+  select exists (
+    select 1 from public.household_members where user_id = auth.uid()
+  );
+$$;
+
+-- 2. PREVIEW a household by code (counts as a try, to stop guessing).
+--    Returns {"name": "...", "members": 2}, or null if the code didn't work.
+create function public.preview_household(code text)
+returns json
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  h public.households;
+  recent_fails int;
+begin
+  if auth.uid() is null then
+    raise exception 'You need to be signed in';
+  end if;
+
+  select count(*) into recent_fails
+  from public.join_attempts
+  where user_id = auth.uid() and tried_at > now() - interval '1 hour';
+
+  if recent_fails >= 10 then
+    raise exception 'Too many tries. Please wait an hour and try again.';
+  end if;
+
+  select * into h
+  from public.households
+  where invite_code = upper(trim(code))
+    and invite_expires_at > now();
+
+  if h.id is null then
+    insert into public.join_attempts (user_id) values (auth.uid());
+    return null;
+  end if;
+
+  return json_build_object(
+    'name', h.name,
+    'members', (select count(*) from public.household_members where household_id = h.id)
+  );
+end;
+$$;
+
+-- 3. CREATE: same as before, but only if you're not in a household yet.
+create or replace function public.create_household(household_name text)
+returns public.households
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  new_household public.households;
+begin
+  if auth.uid() is null then
+    raise exception 'You need to be signed in';
+  end if;
+  if public.in_any_household() then
+    raise exception 'You are already in a household. Leave it first.';
+  end if;
+
+  insert into public.households (name, created_by)
+  values (household_name, auth.uid())
+  returning * into new_household;
+
+  insert into public.household_members (household_id, user_id, role)
+  values (new_household.id, auth.uid(), 'owner');
+
+  return new_household;
+end;
+$$;
+
+-- 4. JOIN: same as Part C, plus the one-household rule.
+create or replace function public.join_household(code text)
+returns uuid
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  found_id uuid;
+  recent_fails int;
+begin
+  if auth.uid() is null then
+    raise exception 'You need to be signed in';
+  end if;
+  if public.in_any_household() then
+    raise exception 'You are already in a household. Leave it first.';
+  end if;
+
+  select count(*) into recent_fails
+  from public.join_attempts
+  where user_id = auth.uid() and tried_at > now() - interval '1 hour';
+
+  if recent_fails >= 10 then
+    raise exception 'Too many tries. Please wait an hour and try again.';
+  end if;
+
+  select id into found_id
+  from public.households
+  where invite_code = upper(trim(code))
+    and invite_expires_at > now();
+
+  if found_id is null then
+    insert into public.join_attempts (user_id) values (auth.uid());
+    return null;
+  end if;
+
+  insert into public.household_members (household_id, user_id)
+  values (found_id, auth.uid())
+  on conflict do nothing;
+
+  return found_id;
+end;
+$$;
+
+-- 5. LEAVE your household.
+create function public.leave_household()
+returns void
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  me public.household_members;
+  next_owner uuid;
+begin
+  select * into me from public.household_members where user_id = auth.uid() limit 1;
+  if me.household_id is null then
+    return; -- not in a household, nothing to do
+  end if;
+
+  delete from public.household_members
+  where household_id = me.household_id and user_id = auth.uid();
+
+  -- Who's left? The person who joined earliest becomes the next owner.
+  select user_id into next_owner
+  from public.household_members
+  where household_id = me.household_id
+  order by joined_at
+  limit 1;
+
+  if next_owner is null then
+    -- Nobody left: delete the empty household.
+    delete from public.households where id = me.household_id;
+  elsif me.role = 'owner' then
+    update public.household_members set role = 'owner'
+    where household_id = me.household_id and user_id = next_owner;
+  end if;
+end;
+$$;
