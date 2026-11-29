@@ -707,3 +707,51 @@ create policy "You can delete your cards" on public.vibe_cards
 -- The vibes table already saves the emoji + label, so only the cards go.
 -- =====================================================================
 drop table public.vibe_cards;
+
+-- =====================================================================
+-- PART L: shopping history, for "whose turn is it?" (added Nov 28)
+-- Every time someone ticks an item as bought, we write it down in
+-- "purchases" (what, who, when). Unticking takes it back out. Clearing
+-- the list keeps the history, so the app can say "Meow's turn" next time.
+-- Nobody can write to this table directly: only the trigger below does.
+-- =====================================================================
+
+-- 1. the history table
+create table public.purchases (
+  id uuid primary key default gen_random_uuid(),
+  household_id uuid not null references public.households (id) on delete cascade,
+  item_name text not null,                 -- lowercased, so "Milk" and "milk " match
+  bought_by uuid references auth.users (id) on delete set null,
+  bought_at timestamptz not null default now(),
+  shopping_item_id uuid references public.shopping_items (id) on delete set null
+);
+create index purchases_household_idx on public.purchases (household_id, item_name);
+
+-- 2. security: roommates can read the history, nobody can change it by hand
+alter table public.purchases enable row level security;
+
+create policy "Roommates can see purchases" on public.purchases
+  for select to authenticated
+  using (public.is_household_member(household_id));
+
+-- 3. the trigger: ticked -> add to history, unticked -> remove it again
+create function public.track_purchase()
+returns trigger
+language plpgsql
+security definer set search_path = ''
+as $$
+begin
+  if old.bought_at is null and new.bought_at is not null then
+    insert into public.purchases (household_id, item_name, bought_by, bought_at, shopping_item_id)
+    values (new.household_id, lower(trim(new.name)), new.bought_by, new.bought_at, new.id);
+  elsif old.bought_at is not null and new.bought_at is null then
+    delete from public.purchases where shopping_item_id = new.id;
+  end if;
+  return new;
+end;
+$$;
+
+create trigger on_shopping_item_bought
+  after update of bought_at on public.shopping_items
+  for each row execute function public.track_purchase();
+
