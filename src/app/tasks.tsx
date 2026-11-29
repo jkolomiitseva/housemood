@@ -22,6 +22,7 @@ import { Spacing } from '@/constants/theme';
 import { type Chore, useChores } from '@/hooks/use-chores';
 import { useTheme } from '@/hooks/use-theme';
 import { friendlyDue, isOverdue } from '@/lib/dates';
+import { suggestAssignee } from '@/lib/fairness';
 
 export default function TasksScreen() {
   const theme = useTheme();
@@ -165,6 +166,10 @@ export default function TasksScreen() {
         onClose={() => setSheet(null)}
         onSave={(changes) => (editing ? updateChore(editing.id, changes) : addChore(changes))}
         onDelete={deleteChore}
+        suggestion={suggestAssignee(
+          chores,
+          roommates.map((r) => r.user_id),
+        )}
       />
     </ThemedView>
   );

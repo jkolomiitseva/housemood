@@ -4,8 +4,9 @@
   - Tap a chore in Tasks -> form filled in with that chore, button says Save,
                             plus a "Delete chore" button at the bottom.
   Fields: title (required), note, who (or anyone), urgency, due date, effort.
-  Effort becomes the chore's points (Quick = 1, Medium = 2, Big = 3) for the
-  fairness score later. The parent screen does the actual saving/deleting.
+  Effort becomes the chore's points (Quick = 1, Medium = 2, Big = 3). The WHO
+  row marks whoever has the lightest load this week with ✨ (see fairness.ts).
+  The parent screen does the actual saving/deleting.
 */
 import { useState } from 'react';
 import {
@@ -34,6 +35,7 @@ type Props = {
   onClose: () => void;
   onSave: (chore: NewChore) => Promise<unknown>; // returns an error, or null if it worked
   onDelete: (id: string) => void;
+  suggestion: { userId: string; points: number } | null; // lightest load this week
 };
 
 // due date choices: label + days from today (null = no date)
@@ -51,7 +53,15 @@ const effortOptions = [
   { label: 'Big', points: 3 },
 ];
 
-export function ChoreSheet({ visible, chore, roommates, onClose, onSave, onDelete }: Props) {
+export function ChoreSheet({
+  visible,
+  chore,
+  roommates,
+  onClose,
+  onSave,
+  onDelete,
+  suggestion,
+}: Props) {
   const theme = useTheme();
   const isEditing = chore !== null;
 
@@ -109,13 +119,16 @@ export function ChoreSheet({ visible, chore, roommates, onClose, onSave, onDelet
   // 4. if the chore has a date that isn't one of our chips (like "Fri, Dec 5"),
   //    show it as its own chip so you can keep it
   const customDue =
-    dueDate !== null && !dueOptions.some((o) => o.days !== null && daysFromToday(o.days) === dueDate);
+    dueDate !== null &&
+    !dueOptions.some((o) => o.days !== null && daysFromToday(o.days) === dueDate);
 
   const inputStyle = [
     styles.input,
     { backgroundColor: theme.backgroundElement, color: theme.text },
   ];
   const canSave = title.trim() !== '' && !busy;
+  const firstName = (id: string) =>
+    roommates.find((r) => r.user_id === id)?.display_name.split(' ')[0] || 'Roommate';
 
   // 5. the sheet
   return (
@@ -135,7 +148,8 @@ export function ChoreSheet({ visible, chore, roommates, onClose, onSave, onDelet
             {busy ? (
               <ActivityIndicator color={theme.accent} />
             ) : (
-              <ThemedText style={{ color: theme.accent, fontWeight: 700, opacity: canSave ? 1 : 0.4 }}>
+              <ThemedText
+                style={{ color: theme.accent, fontWeight: 700, opacity: canSave ? 1 : 0.4 }}>
                 {isEditing ? 'Save' : 'Add'}
               </ThemedText>
             )}
@@ -162,27 +176,60 @@ export function ChoreSheet({ visible, chore, roommates, onClose, onSave, onDelet
             multiline
           />
 
-          <ThemedText type="smallBold" themeColor="textSecondary">WHO</ThemedText>
+          <ThemedText type="smallBold" themeColor="textSecondary">
+            WHO
+          </ThemedText>
           <View style={styles.chips}>
-            <Chip label="Anyone" selected={assignedTo === null} onPress={() => setAssignedTo(null)} />
+            <Chip
+              label="Anyone"
+              selected={assignedTo === null}
+              onPress={() => setAssignedTo(null)}
+            />
             {roommates.map((r) => (
               <Chip
                 key={r.user_id}
-                label={r.display_name.split(' ')[0] || 'Roommate'}
+                label={
+                  (r.user_id === suggestion?.userId ? '✨ ' : '') +
+                  (r.display_name.split(' ')[0] || 'Roommate')
+                }
                 selected={assignedTo === r.user_id}
                 onPress={() => setAssignedTo(r.user_id)}
               />
             ))}
           </View>
+          {/* fairness hint: tap it to assign them */}
+          {suggestion && assignedTo !== suggestion.userId && (
+            <Pressable onPress={() => setAssignedTo(suggestion.userId)}>
+              <ThemedText type="small" themeColor="textSecondary">
+                ✨ {firstName(suggestion.userId)} has the lightest load this week (
+                {suggestion.points} {suggestion.points === 1 ? 'pt' : 'pts'}).{' '}
+                <ThemedText type="small" style={{ color: theme.accent, fontWeight: 700 }}>
+                  Assign to {firstName(suggestion.userId)}
+                </ThemedText>
+              </ThemedText>
+            </Pressable>
+          )}
 
-          <ThemedText type="smallBold" themeColor="textSecondary">URGENCY</ThemedText>
+          <ThemedText type="smallBold" themeColor="textSecondary">
+            URGENCY
+          </ThemedText>
           <View style={styles.chips}>
             <Chip label="Low" selected={urgency === 'low'} onPress={() => setUrgency('low')} />
-            <Chip label="Normal" selected={urgency === 'normal'} onPress={() => setUrgency('normal')} />
-            <Chip label="Urgent" selected={urgency === 'urgent'} onPress={() => setUrgency('urgent')} />
+            <Chip
+              label="Normal"
+              selected={urgency === 'normal'}
+              onPress={() => setUrgency('normal')}
+            />
+            <Chip
+              label="Urgent"
+              selected={urgency === 'urgent'}
+              onPress={() => setUrgency('urgent')}
+            />
           </View>
 
-          <ThemedText type="smallBold" themeColor="textSecondary">DUE</ThemedText>
+          <ThemedText type="smallBold" themeColor="textSecondary">
+            DUE
+          </ThemedText>
           <View style={styles.chips}>
             {dueOptions.map((o) => {
               const value = o.days === null ? null : daysFromToday(o.days);
@@ -200,7 +247,9 @@ export function ChoreSheet({ visible, chore, roommates, onClose, onSave, onDelet
             )}
           </View>
 
-          <ThemedText type="smallBold" themeColor="textSecondary">EFFORT</ThemedText>
+          <ThemedText type="smallBold" themeColor="textSecondary">
+            EFFORT
+          </ThemedText>
           <View style={styles.chips}>
             {effortOptions.map((o) => (
               <Chip
