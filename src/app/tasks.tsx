@@ -21,7 +21,7 @@ import { ThemedView } from '@/components/themed-view';
 import { Spacing } from '@/constants/theme';
 import { type Chore, useChores } from '@/hooks/use-chores';
 import { useTheme } from '@/hooks/use-theme';
-import { friendlyDue } from '@/lib/dates';
+import { friendlyDue, isOverdue } from '@/lib/dates';
 
 export default function TasksScreen() {
   const theme = useTheme();
@@ -87,7 +87,12 @@ export default function TasksScreen() {
           <ThemedText style={done ? styles.doneTitle : undefined}>{item.title}</ThemedText>
           <ThemedText
             type="small"
-            style={{ color: due === 'Overdue' && !done ? theme.danger : theme.textSecondary }}>
+            style={{
+              color:
+                item.due_date !== null && isOverdue(item.due_date) && !done
+                  ? theme.danger
+                  : theme.textSecondary,
+            }}>
             {details}
           </ThemedText>
         </View>

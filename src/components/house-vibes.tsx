@@ -126,7 +126,7 @@ export function HouseVibes({ roommates, vibes, myId, onEditMine }: Props) {
               {selectedVibe.note !== '' && <ThemedText>“{selectedVibe.note}”</ThemedText>}
               <ThemedText type="small" themeColor="textSecondary">
                 {presetFor(selectedVibe)?.hint ?? 'Their own vibe'} · updated{' '}
-                {timeAgo(selectedVibe.updated_at).toLowerCase()}
+                {timeAgo(selectedVibe.updated_at)}
               </ThemedText>
             </>
           ) : (

@@ -3,7 +3,7 @@
   From top to bottom:
   - a greeting with today's date and your household's name
   - House vibes: everyone's vibe for the week (and a nudge to set yours)
-  - "Due today": the 3 most important chores due today or overdue (with a
+  - "To do today": the 3 most important chores due today or overdue (with a
     "See all" link if there are more). Tap the circle to finish it right
     here; it stays ticked until tomorrow so you can undo
   - the shopping list at a glance (tap it to jump to the full list)
@@ -16,7 +16,7 @@ import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
- 
+
 import { HouseVibes } from '@/components/house-vibes';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
@@ -28,8 +28,8 @@ import { useSession } from '@/hooks/use-session';
 import { useShopping } from '@/hooks/use-shopping';
 import { useTheme } from '@/hooks/use-theme';
 import { useVibes } from '@/hooks/use-vibes';
-import { daysFromToday, friendlyDue, timeAgo, toDateString } from '@/lib/dates';
- 
+import { daysFromToday, friendlyDue, isOverdue, timeAgo, toDateString } from '@/lib/dates';
+
 // "Good morning" before noon, "Good afternoon" until 5 PM, then "Good evening"
 function greeting() {
   const hour = new Date().getHours();
@@ -37,7 +37,7 @@ function greeting() {
   if (hour < 17) return 'Good afternoon';
   return 'Good evening';
 }
- 
+
 export default function TodayScreen() {
   const theme = useTheme();
   const { session } = useSession();
@@ -49,7 +49,7 @@ export default function TodayScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const myId = session?.user.id;
   const today = daysFromToday(0);
- 
+
   // 1. user_id -> first name ("You" for me)
   function nameOf(userId: string | null) {
     if (!userId) return 'Anyone';
@@ -58,7 +58,7 @@ export default function TodayScreen() {
     return person?.display_name.split(' ')[0] || 'Roommate';
   }
   const myFirstName = roommates.find((r) => r.user_id === myId)?.display_name.split(' ')[0] ?? '';
- 
+
   // 2. sort the chores into the sections
   const open = chores.filter((c) => !c.done_at);
   // due today or overdue. Ones finished today stay here too (ticked), so a
@@ -81,20 +81,20 @@ export default function TodayScreen() {
     .sort((a, b) => (a.done_at! < b.done_at! ? 1 : -1))
     .slice(0, 3);
   const toBuy = shopping.items.filter((i) => !i.bought_at);
- 
+
   // 3. pull down to refresh everything
   async function handleRefresh() {
     setRefreshing(true);
     await Promise.all([reload(), shopping.reload(), reloadVibes()]);
     setRefreshing(false);
   }
- 
+
   // 4. jump to the Tasks tab, on the chores or shopping side
   //    ("at" makes every tap count as new, even if the side didn't change)
   function openTasks(view: 'chores' | 'shopping') {
     router.navigate({ pathname: '/tasks', params: { view, at: String(Date.now()) } });
   }
- 
+
   // 5. one chore row with a tappable circle
   function renderChore(chore: Chore) {
     const done = !!chore.done_at;
@@ -118,7 +118,12 @@ export default function TodayScreen() {
           <ThemedText style={done ? styles.doneTitle : undefined}>{chore.title}</ThemedText>
           <ThemedText
             type="small"
-            style={{ color: due === 'Overdue' && !done ? theme.danger : theme.textSecondary }}>
+            style={{
+              color:
+                chore.due_date !== null && isOverdue(chore.due_date) && !done
+                  ? theme.danger
+                  : theme.textSecondary,
+            }}>
             {details}
           </ThemedText>
         </View>
@@ -132,9 +137,9 @@ export default function TodayScreen() {
       </Pressable>
     );
   }
- 
+
   const card = [styles.card, { backgroundColor: theme.backgroundElement }];
- 
+
   // 6. the screen
   return (
     <ThemedView style={styles.container}>
@@ -155,7 +160,7 @@ export default function TodayScreen() {
             </ThemedText>
             {household && <ThemedText themeColor="textSecondary">{household.name}</ThemedText>}
           </View>
- 
+
           {/* house vibes */}
           <HouseVibes
             roommates={roommates}
@@ -163,12 +168,12 @@ export default function TodayScreen() {
             myId={myId}
             onEditMine={() => setVibeSheetOpen(true)}
           />
- 
+
           {/* due today */}
           <View style={card}>
             <View style={styles.cardHeader}>
               <ThemedText type="smallBold" themeColor="textSecondary">
-                DUE TODAY
+                TO DO TODAY
               </ThemedText>
               {overdueCount > 0 && (
                 <View style={[styles.badge, { backgroundColor: theme.danger }]}>
@@ -197,7 +202,7 @@ export default function TodayScreen() {
               </ThemedText>
             )}
           </View>
- 
+
           {/* shopping at a glance */}
           <Pressable onPress={() => openTasks('shopping')} style={[card, styles.shopping]}>
             <SymbolView name="cart.fill" size={26} tintColor={theme.accent} />
@@ -215,7 +220,7 @@ export default function TodayScreen() {
             </View>
             <SymbolView name="chevron.right" size={14} tintColor={theme.textSecondary} />
           </Pressable>
- 
+
           {/* up next for you */}
           {upNext.length > 0 && (
             <View style={card}>
@@ -225,7 +230,7 @@ export default function TodayScreen() {
               {upNext.map(renderChore)}
             </View>
           )}
- 
+
           {/* recently done */}
           {recentlyDone.length > 0 && (
             <View style={card}>
@@ -250,7 +255,7 @@ export default function TodayScreen() {
           )}
         </ScrollView>
       </SafeAreaView>
- 
+
       <VibeSheet
         key={myVibe?.updated_at ?? 'none'}
         visible={vibeSheetOpen}
@@ -261,7 +266,7 @@ export default function TodayScreen() {
     </ThemedView>
   );
 }
- 
+
 const styles = StyleSheet.create({
   container: { flex: 1 },
   safeArea: { flex: 1 },
@@ -277,4 +282,3 @@ const styles = StyleSheet.create({
   badge: { paddingHorizontal: Spacing.two, paddingVertical: 2, borderRadius: 999 },
   badgeText: { color: '#fff', fontSize: 12, lineHeight: 16 },
 });
- 

@@ -8,10 +8,21 @@
     "Recently bought" (you · today). Only the buyer can untick it.
   - The same thing can't be on the list twice, so no 5 milks.
   - Long-press to remove something.
+  - The keyboard stays open for adding several things in a row; scroll the
+    list or hit return on an empty box to close it.
 */
 import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
-import { Alert, FlatList, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import {
+  Alert,
+  FlatList,
+  Keyboard,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  TextInput,
+  View,
+} from 'react-native';
 
 import { Chip } from '@/components/chip';
 import { ThemedText } from '@/components/themed-text';
@@ -54,8 +65,10 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
   const who = (id: string) => (id === myId ? 'you' : nameOf(id));
 
   // 3. add something (typed or tapped), then clear the box
+  //    (return on an empty box closes the keyboard; otherwise it stays
+  //    open so you can add the next thing right away)
   async function add(name: string) {
-    if (!name.trim()) return;
+    if (!name.trim()) return Keyboard.dismiss();
     setText('');
     const problem = await addItem(name);
     if (problem) {
@@ -99,7 +112,7 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
               </ThemedText>
               {' · '}
               {info.lastBuyer === myId ? 'You' : nameOf(info.lastBuyer)} bought it{' '}
-              {timeAgo(info.lastAt).toLowerCase()}
+              {timeAgo(info.lastAt)}
             </ThemedText>
           )}
         </View>
@@ -123,7 +136,7 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
             <SymbolView name="checkmark.circle.fill" size={22} tintColor={theme.success} />
             <ThemedText style={styles.rowText}>{item.name}</ThemedText>
             <ThemedText type="small" themeColor="textSecondary">
-              {item.bought_by ? who(item.bought_by) : ''} · {timeAgo(item.bought_at!).toLowerCase()}
+              {item.bought_by ? who(item.bought_by) : ''} · {timeAgo(item.bought_at!)}
             </ThemedText>
           </Pressable>
         ))}
@@ -174,6 +187,8 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
         renderItem={renderNeeded}
         contentContainerStyle={styles.list}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag" // scroll the list to close the keyboard
+        automaticallyAdjustKeyboardInsets // and the list can scroll above it
         refreshing={refreshing}
         onRefresh={handleRefresh}
         ListEmptyComponent={
