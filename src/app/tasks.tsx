@@ -8,10 +8,11 @@
   Roommates' changes show up live on both.
 */
 import { SymbolView } from 'expo-symbols';
-import { useState } from 'react';
+import { useLocalSearchParams } from 'expo-router';
+import { useEffect, useState } from 'react';
 import { Alert, FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-
+ 
 import { ChoreSheet } from '@/components/chore-sheet';
 import { SegmentedControl } from '@/components/segmented-control';
 import { ShoppingList } from '@/components/shopping-list';
@@ -21,7 +22,7 @@ import { Spacing } from '@/constants/theme';
 import { type Chore, useChores } from '@/hooks/use-chores';
 import { useTheme } from '@/hooks/use-theme';
 import { friendlyDue } from '@/lib/dates';
-
+ 
 export default function TasksScreen() {
   const theme = useTheme();
   const { chores, roommates, loading, reload, addChore, updateChore, toggleDone, deleteChore } =
@@ -31,21 +32,27 @@ export default function TasksScreen() {
   const editing = sheet !== null && sheet !== 'new' ? sheet : null;
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<'chores' | 'shopping'>('chores');
-
+ 
+  // 0. the Today tab can send us here opened on a side (?view=shopping)
+  const { view, at } = useLocalSearchParams<{ view?: string; at?: string }>();
+  useEffect(() => {
+    if (view === 'chores' || view === 'shopping') setTab(view);
+  }, [view, at]);
+ 
   // 1. user_id -> first name, so a row can say "Alex"
   function nameOf(userId: string | null) {
     if (!userId) return 'Anyone';
     const person = roommates.find((r) => r.user_id === userId);
     return person?.display_name.split(' ')[0] || 'Roommate';
   }
-
+ 
   // 2. pull down to refresh
   async function handleRefresh() {
     setRefreshing(true);
     await reload();
     setRefreshing(false);
   }
-
+ 
   // 3. long-press -> "Delete this chore?"
   function confirmDelete(chore: Chore) {
     Alert.alert(`Delete "${chore.title}"?`, 'This removes it for everyone.', [
@@ -53,13 +60,13 @@ export default function TasksScreen() {
       { text: 'Delete', style: 'destructive', onPress: () => deleteChore(chore.id) },
     ]);
   }
-
+ 
   // 4. one chore row
   function renderChore({ item }: { item: Chore }) {
     const done = !!item.done_at;
     const due = item.due_date ? friendlyDue(item.due_date) : null;
     const details = [nameOf(item.assigned_to), due].filter(Boolean).join(' · ');
-
+ 
     return (
       <Pressable
         onPress={() => setSheet(item)}
@@ -75,7 +82,7 @@ export default function TasksScreen() {
             tintColor={done ? theme.success : theme.textSecondary}
           />
         </Pressable>
-
+ 
         <View style={styles.rowText}>
           <ThemedText style={done ? styles.doneTitle : undefined}>{item.title}</ThemedText>
           <ThemedText
@@ -84,7 +91,7 @@ export default function TasksScreen() {
             {details}
           </ThemedText>
         </View>
-
+ 
         {item.urgency === 'urgent' && !done && (
           <View style={[styles.badge, { backgroundColor: theme.danger }]}>
             <ThemedText type="smallBold" style={styles.badgeText}>
@@ -95,7 +102,7 @@ export default function TasksScreen() {
       </Pressable>
     );
   }
-
+ 
   // 5. the screen
   return (
     <ThemedView style={styles.container}>
@@ -111,7 +118,7 @@ export default function TasksScreen() {
             </Pressable>
           )}
         </View>
-
+ 
         <SegmentedControl
           options={[
             { value: 'chores', label: 'Chores' },
@@ -120,7 +127,7 @@ export default function TasksScreen() {
           value={tab}
           onChange={setTab}
         />
-
+ 
         {tab === 'shopping' ? (
           <ShoppingList nameOf={nameOf} />
         ) : (
@@ -144,7 +151,7 @@ export default function TasksScreen() {
           />
         )}
       </SafeAreaView>
-
+ 
       <ChoreSheet
         key={editing?.id ?? 'new'}
         visible={sheet !== null}
@@ -157,7 +164,7 @@ export default function TasksScreen() {
     </ThemedView>
   );
 }
-
+ 
 const styles = StyleSheet.create({
   container: { flex: 1 },
   safeArea: { flex: 1, paddingHorizontal: Spacing.four },
@@ -190,3 +197,4 @@ const styles = StyleSheet.create({
   empty: { alignItems: 'center', marginTop: Spacing.six, gap: Spacing.one },
   emptyText: { textAlign: 'center' },
 });
+ 

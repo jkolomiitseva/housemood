@@ -575,3 +575,135 @@ create policy "Roommates can remove items" on public.shopping_items
 -- 4. live updates, so the list changes on everyone's phone right away
 alter publication supabase_realtime add table public.shopping_items;
  
+
+-- =====================================================================
+-- PART H: only the person who did it can undo it (added Nov 28)
+-- Once a chore is finished or an item is bought, only that person can
+-- untick it (or change it). Everyone else can still see it and clear it.
+-- =====================================================================
+
+-- 1. shopping: only the buyer can untick a bought item,
+--    and you can only mark things as bought by yourself
+drop policy "Roommates can tick items" on public.shopping_items;
+
+create policy "Roommates can tick items" on public.shopping_items
+  for update to authenticated
+  using (
+    public.is_household_member(household_id)
+    and (bought_at is null or bought_by is null or bought_by = auth.uid())
+  )
+  with check (
+    public.is_household_member(household_id)
+    and (bought_at is null or bought_by = auth.uid())
+  );
+
+-- 2. chores: same idea, only the person who finished it can undo it
+drop policy "Roommates can edit chores" on public.chores;
+
+create policy "Roommates can edit chores" on public.chores
+  for update to authenticated
+  using (
+    public.is_household_member(household_id)
+    and (done_at is null or done_by is null or done_by = auth.uid())
+  )
+  with check (
+    public.is_household_member(household_id)
+    and (done_at is null or done_by = auth.uid())
+    and (assigned_to is null or exists (
+      select 1 from public.household_members m
+      where m.household_id = chores.household_id and m.user_id = chores.assigned_to
+    ))
+  );
+
+  -- =====================================================================
+-- PART I: vibes (added Nov 28)
+-- Each person sets a light "vibe" for the week (heads down, cozy, up for
+-- plans, out & about) plus an optional short note. One vibe per person per
+-- household; setting a new one replaces the old one. Roommates can see
+-- each other's vibes, but you can only set your own.
+-- =====================================================================
+ 
+-- 1. the vibes table
+create table public.vibes (
+  household_id uuid not null references public.households (id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  vibe text not null check (vibe in ('heads_down', 'cozy', 'up_for_plans', 'out')),
+  note text not null default '' check (char_length(note) <= 80),
+  updated_at timestamptz not null default now(),
+  primary key (household_id, user_id)
+);
+ 
+-- 2. security: roommates can see vibes, you can only set or remove your own
+alter table public.vibes enable row level security;
+ 
+create policy "Roommates can see vibes" on public.vibes
+  for select to authenticated
+  using (public.is_household_member(household_id));
+ 
+create policy "You can set your vibe" on public.vibes
+  for insert to authenticated
+  with check (public.is_household_member(household_id) and user_id = auth.uid());
+ 
+create policy "You can change your vibe" on public.vibes
+  for update to authenticated
+  using (user_id = auth.uid())
+  with check (public.is_household_member(household_id) and user_id = auth.uid());
+ 
+create policy "You can remove your vibe" on public.vibes
+  for delete to authenticated
+  using (user_id = auth.uid());
+ 
+-- 3. live updates, so a new vibe shows up on everyone's Today right away
+alter publication supabase_realtime add table public.vibes;
+ 
+
+-- =====================================================================
+-- PART J: your own vibe cards (added Nov 28)
+-- Everyone gets their own set of vibe cards to pick from. It starts with
+-- the 4 defaults, and you can edit, add or delete them. A vibe now saves
+-- the emoji + label you picked, so it shows exactly what you chose.
+-- =====================================================================
+
+-- 1. vibes save the emoji + label directly (instead of one of 4 fixed keys)
+alter table public.vibes
+  add column emoji text not null default '🛋️' check (char_length(trim(emoji)) between 1 and 16),
+  add column label text not null default 'Cozy at home' check (char_length(trim(label)) between 1 and 24);
+
+update public.vibes set emoji = case vibe
+    when 'heads_down' then '🎧' when 'cozy' then '🛋️'
+    when 'up_for_plans' then '🙌' else '✈️' end,
+  label = case vibe
+    when 'heads_down' then 'Heads down' when 'cozy' then 'Cozy at home'
+    when 'up_for_plans' then 'Up for plans' else 'Out & about' end;
+
+alter table public.vibes drop column vibe;
+
+-- 2. my vibe cards: only I can see or change mine
+create table public.vibe_cards (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  emoji text not null check (char_length(trim(emoji)) between 1 and 16),
+  label text not null check (char_length(trim(label)) between 1 and 24),
+  position int not null default 0,
+  created_at timestamptz not null default now()
+);
+create index vibe_cards_user_idx on public.vibe_cards (user_id);
+
+alter table public.vibe_cards enable row level security;
+
+create policy "You can see your cards" on public.vibe_cards
+  for select to authenticated using (user_id = auth.uid());
+create policy "You can add cards" on public.vibe_cards
+  for insert to authenticated with check (user_id = auth.uid());
+create policy "You can edit your cards" on public.vibe_cards
+  for update to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
+create policy "You can delete your cards" on public.vibe_cards
+  for delete to authenticated using (user_id = auth.uid());
+
+-- =====================================================================
+-- PART K: back to 4 shared vibes + "make your own" (added Nov 28)
+-- Personal vibe cards made vibes hard for roommates to understand, so
+-- everyone now shares the same 4 vibes, plus a one-off custom one.
+-- The vibes table already saves the emoji + label, so only the cards go.
+-- =====================================================================
+drop table public.vibe_cards;
