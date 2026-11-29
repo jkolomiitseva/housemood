@@ -755,3 +755,37 @@ create trigger on_shopping_item_bought
   after update of bought_at on public.shopping_items
   for each row execute function public.track_purchase();
 
+-- =====================================================================
+-- PART N: household chat (added Nov 29)
+-- One group chat per household. Roommates can read and send messages,
+-- and you can unsend (delete) your own. Nobody can edit a message, and
+-- nobody outside the house can see anything.
+-- =====================================================================
+
+-- 1. the messages table
+create table public.messages (
+  id uuid primary key default gen_random_uuid(),
+  household_id uuid not null references public.households (id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  body text not null check (char_length(trim(body)) between 1 and 1000),
+  created_at timestamptz not null default now()
+);
+create index messages_household_idx on public.messages (household_id, created_at desc);
+
+-- 2. security
+alter table public.messages enable row level security;
+
+create policy "Roommates can read messages" on public.messages
+  for select to authenticated
+  using (public.is_household_member(household_id));
+
+create policy "Roommates can send messages" on public.messages
+  for insert to authenticated
+  with check (public.is_household_member(household_id) and user_id = auth.uid());
+
+create policy "You can unsend your messages" on public.messages
+  for delete to authenticated
+  using (user_id = auth.uid());
+
+-- 3. live updates, so new messages pop up right away
+alter publication supabase_realtime add table public.messages;
