@@ -11,6 +11,7 @@
 import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { useColorScheme } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
 import AppTabs from '@/components/app-tabs';
@@ -36,11 +37,14 @@ export default function RootLayout() {
   else screen = <AppTabs />;
 
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-      <HouseholdContext.Provider value={household}>
-        <AnimatedSplashOverlay />
-        {screen}
-      </HouseholdContext.Provider>
-    </ThemeProvider>
+    // GestureHandlerRootView lets swipe gestures (like swipe to reply) work anywhere
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
+        <HouseholdContext.Provider value={household}>
+          <AnimatedSplashOverlay />
+          {screen}
+        </HouseholdContext.Provider>
+      </ThemeProvider>
+    </GestureHandlerRootView>
   );
 }

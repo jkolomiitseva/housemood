@@ -1,89 +1,289 @@
 /*
   The household group chat.
   Loads the latest 100 messages (newest first, which is what the upside-down
-  chat list wants), sends new ones, and lets you unsend your own. It listens
-  live: a roommate's message shows up the moment it's sent, without
-  reloading everything.
+  chat list wants), and lets you send (optionally as a reply), edit or
+  unsend your own messages, report someone else's, and block a roommate
+  (their messages get hidden for you). It also handles emoji reactions and
+  "seen" (when each roommate last opened the chat), and the one pinned
+  message per house (pinned for 24 hours, 7 days or 30 days). Everything is
+  live, so new, edited and unsent messages, reactions, "seen" and the pin
+  update right away.
 */
 import { useCallback, useEffect, useId, useState } from 'react';
 
 import { useHousehold } from '@/hooks/use-household';
+import { useSession } from '@/hooks/use-session';
 import { supabase } from '@/lib/supabase';
 
-export type Message = { id: string; user_id: string; body: string; created_at: string };
+export type Message = {
+  id: string;
+  user_id: string;
+  body: string;
+  created_at: string;
+  reply_to: string | null; // the message this one answers
+  edited_at: string | null; // set by the database when the text changes
+};
+
+export type ReportReason = 'spam' | 'harassment' | 'other';
+export type Reaction = { message_id: string; user_id: string; emoji: string };
+export type ChatRead = { user_id: string; last_read_at: string };
+export type Pin = {
+  message_id: string;
+  pinned_by: string;
+  expires_at: string;
+  body: string; // the pinned message's text and who wrote it
+  user_id: string;
+};
+
+const COLUMNS = 'id, user_id, body, created_at, reply_to, edited_at';
 
 export function useMessages() {
   const { household } = useHousehold();
   const householdId = household?.id;
+  const { session } = useSession();
+  const myId = session?.user.id;
   const [messages, setMessages] = useState<Message[]>([]);
+  const [blocked, setBlocked] = useState<string[]>([]); // user ids I blocked
+  const [reactions, setReactions] = useState<Reaction[]>([]);
+  const [reads, setReads] = useState<ChatRead[]>([]);
+  const [pin, setPin] = useState<Pin | null>(null);
   const [loading, setLoading] = useState(true);
   const instance = useId(); // unique per copy of the hook, see use-chores
 
-  // add a message to the list once (newest first), skipping ones we already have
-  const addToList = (m: Message) =>
+  // put a message in the list (or replace it if we have it), newest first
+  const upsertInList = (m: Message) =>
     setMessages((list) =>
-      list.some((x) => x.id === m.id)
-        ? list
-        : [m, ...list].sort((a, b) => (a.created_at < b.created_at ? 1 : -1)),
+      [m, ...list.filter((x) => x.id !== m.id)].sort((a, b) =>
+        a.created_at < b.created_at ? 1 : -1,
+      ),
     );
 
-  // 1. load the latest 100
+  // 1. load the latest 100 messages + who I've blocked
   const reload = useCallback(async () => {
     if (!householdId) return;
-    const { data } = await supabase
-      .from('messages')
-      .select('id, user_id, body, created_at')
-      .eq('household_id', householdId)
-      .order('created_at', { ascending: false })
-      .limit(100);
-    setMessages(data ?? []);
+    const [messagesRes, blocksRes] = await Promise.all([
+      supabase
+        .from('messages')
+        .select(COLUMNS)
+        .eq('household_id', householdId)
+        .order('created_at', { ascending: false })
+        .limit(100),
+      supabase.from('blocks').select('blocked'),
+    ]);
+    setMessages(messagesRes.data ?? []);
+    setBlocked((blocksRes.data ?? []).map((b) => b.blocked));
     setLoading(false);
+    await Promise.all([loadReactions(), loadReads(), loadPin()]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [householdId]);
+
+  // 1c. reactions for the messages we have, and everyone's "last read" time
+  async function loadReactions() {
+    if (!householdId) return;
+    const { data } = await supabase
+      .from('message_reactions')
+      .select('message_id, user_id, emoji, messages!inner(household_id)')
+      .eq('messages.household_id', householdId);
+    setReactions(
+      (data ?? []).map(({ message_id, user_id, emoji }) => ({ message_id, user_id, emoji })),
+    );
+  }
+  async function loadReads() {
+    if (!householdId) return;
+    const { data } = await supabase
+      .from('chat_reads')
+      .select('user_id, last_read_at')
+      .eq('household_id', householdId);
+    setReads(data ?? []);
+  }
+
+  // 1d. the pin (with the message's text, in case it's older than the 100 we load)
+  async function loadPin() {
+    if (!householdId) return;
+    const { data } = await supabase
+      .from('chat_pins')
+      .select('message_id, pinned_by, expires_at, messages(body, user_id)')
+      .eq('household_id', householdId)
+      .gt('expires_at', new Date().toISOString())
+      .maybeSingle();
+    const msg = data?.messages as unknown as { body: string; user_id: string } | null;
+    setPin(data && msg ? { ...data, body: msg.body, user_id: msg.user_id } : null);
+  }
 
   useEffect(() => {
     reload();
   }, [reload]);
 
-  // 1b. live: new message -> add it; unsent message -> take it out
+  // 1b. live: new or edited message -> put it in; unsent -> take it out
   useEffect(() => {
     if (!householdId) return;
+    const mine = { schema: 'public', table: 'messages', filter: `household_id=eq.${householdId}` };
     const channel = supabase
       .channel(`messages-${householdId}-${instance}`)
+      .on('postgres_changes', { event: 'INSERT', ...mine }, (p) => upsertInList(p.new as Message))
+      .on('postgres_changes', { event: 'UPDATE', ...mine }, (p) => upsertInList(p.new as Message))
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages' }, (p) =>
+        setMessages((list) => list.filter((m) => m.id !== (p.old as { id: string }).id)),
+      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'message_reactions' }, () =>
+        loadReactions(),
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'chat_reads',
+          filter: `household_id=eq.${householdId}`,
+        },
+        () => loadReads(),
+      )
       .on(
         'postgres_changes',
         {
           event: 'INSERT',
           schema: 'public',
-          table: 'messages',
+          table: 'chat_pins',
           filter: `household_id=eq.${householdId}`,
         },
-        (payload) => addToList(payload.new as Message),
+        () => loadPin(),
       )
-      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'messages' }, (payload) =>
-        setMessages((list) => list.filter((m) => m.id !== (payload.old as { id: string }).id)),
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'chat_pins',
+          filter: `household_id=eq.${householdId}`,
+        },
+        () => loadPin(),
+      )
+      // deletes can't be filtered, so just check again
+      .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'chat_pins' }, () =>
+        loadPin(),
       )
       .subscribe();
     return () => {
       supabase.removeChannel(channel);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [householdId, instance]);
 
-  // 2. send (shows up right away, the live update won't add it twice)
-  async function send(body: string) {
+  // 2. send (as a reply if replyTo is given); shows up right away
+  async function send(body: string, replyTo: string | null = null) {
     const { data, error } = await supabase
       .from('messages')
-      .insert({ body: body.trim(), household_id: householdId })
-      .select('id, user_id, body, created_at')
+      .insert({ body: body.trim(), household_id: householdId, reply_to: replyTo })
+      .select(COLUMNS)
       .single();
-    if (data) addToList(data);
+    if (data) upsertInList(data);
     return error;
   }
 
-  // 3. unsend one of mine
+  // 3. edit one of mine (the database adds the "edited" time)
+  async function edit(id: string, body: string) {
+    const { data, error } = await supabase
+      .from('messages')
+      .update({ body: body.trim() })
+      .eq('id', id)
+      .select(COLUMNS)
+      .single();
+    if (data) upsertInList(data);
+    return error;
+  }
+
+  // 4. unsend one of mine
   async function unsend(id: string) {
     setMessages((list) => list.filter((m) => m.id !== id));
     await supabase.from('messages').delete().eq('id', id);
   }
 
-  return { messages, loading, reload, send, unsend };
+  // 5. report someone's message (we keep a copy of the text in case it's unsent)
+  async function report(m: Message, reason: ReportReason) {
+    const { error } = await supabase.from('reports').insert({
+      message_id: m.id,
+      reported_user: m.user_id,
+      message_body: m.body,
+      reason,
+    });
+    return error;
+  }
+
+  // 6. block a roommate: their messages disappear for me
+  async function block(userId: string) {
+    setBlocked((list) => [...list, userId]);
+    const { error } = await supabase.from('blocks').insert({ blocked: userId });
+    return error;
+  }
+
+  // 7. react to a message (null = take my reaction off). One per person.
+  async function react(messageId: string, emoji: string | null) {
+    if (!myId) return;
+    // show it right away
+    setReactions((list) => [
+      ...list.filter((r) => !(r.message_id === messageId && r.user_id === myId)),
+      ...(emoji ? [{ message_id: messageId, user_id: myId, emoji }] : []),
+    ]);
+    if (emoji) {
+      await supabase
+        .from('message_reactions')
+        .upsert({ message_id: messageId, user_id: myId, emoji });
+    } else {
+      await supabase
+        .from('message_reactions')
+        .delete()
+        .eq('message_id', messageId)
+        .eq('user_id', myId);
+    }
+  }
+
+  // 8. "I've seen everything up to now"
+  async function markRead() {
+    if (!householdId) return;
+    await supabase
+      .from('chat_reads')
+      .upsert({ household_id: householdId, user_id: myId, last_read_at: new Date().toISOString() });
+  }
+
+  // 9. pin a message for the house (replaces the old pin), or unpin
+  async function pinMessage(messageId: string, days: number) {
+    if (!householdId || !myId) return;
+    const now = new Date();
+    const { error } = await supabase.from('chat_pins').upsert(
+      {
+        household_id: householdId,
+        message_id: messageId,
+        pinned_by: myId,
+        pinned_at: now.toISOString(),
+        expires_at: new Date(+now + days * 24 * 60 * 60 * 1000).toISOString(),
+      },
+      { onConflict: 'household_id' },
+    );
+    await loadPin();
+    return error;
+  }
+  async function unpin() {
+    if (!householdId) return;
+    setPin(null);
+    await supabase.from('chat_pins').delete().eq('household_id', householdId);
+  }
+
+  return {
+    pin,
+    pinMessage,
+    unpin,
+    messages: messages.filter((m) => !blocked.includes(m.user_id)),
+    reactions,
+    reads,
+    react,
+    markRead,
+    allMessages: messages, // including blocked people's, to show what a reply points at
+    loading,
+    reload,
+    send,
+    edit,
+    unsend,
+    report,
+    block,
+  };
 }

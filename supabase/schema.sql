@@ -789,3 +789,249 @@ create policy "You can unsend your messages" on public.messages
 
 -- 3. live updates, so new messages pop up right away
 alter publication supabase_realtime add table public.messages;
+
+
+-- =====================================================================
+-- PART O: chat replies, edits, reports and blocks (added Nov 29)
+-- - Reply to a message (we remember which one).
+-- - Edit your own messages; the database stamps "edited" itself, so it
+--   can't be faked, and only the text can change.
+-- - Report a message (saved for the app owner to review in Supabase).
+-- - Block someone: their messages are hidden for you.
+-- =====================================================================
+
+-- 1. replies + edits
+alter table public.messages
+  add column reply_to uuid references public.messages (id) on delete set null,
+  add column edited_at timestamptz;
+
+-- only the text can be changed, and only on your own messages
+revoke update on public.messages from authenticated;
+grant update (body) on public.messages to authenticated;
+
+create policy "You can edit your messages" on public.messages
+  for update to authenticated
+  using (user_id = auth.uid())
+  with check (user_id = auth.uid() and public.is_household_member(household_id));
+
+-- stamp edited_at whenever the text changes
+create function public.stamp_message_edit()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if new.body is distinct from old.body then
+    new.edited_at := now();
+  end if;
+  return new;
+end;
+$$;
+
+create trigger on_message_edit
+  before update on public.messages
+  for each row execute function public.stamp_message_edit();
+
+-- 2. reports: anyone in the house can report a message; nobody can read
+--    reports in the app (you review them in the Supabase dashboard)
+create table public.reports (
+  id uuid primary key default gen_random_uuid(),
+  reporter uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  message_id uuid references public.messages (id) on delete set null,
+  reported_user uuid references auth.users (id) on delete set null,
+  message_body text not null default '',   -- a copy, in case it gets unsent
+  reason text not null check (reason in ('spam', 'harassment', 'other')),
+  created_at timestamptz not null default now()
+);
+alter table public.reports enable row level security;
+
+create policy "Roommates can report messages" on public.reports
+  for insert to authenticated
+  with check (
+    reporter = auth.uid()
+    and exists (
+      select 1 from public.messages m
+      where m.id = message_id and public.is_household_member(m.household_id)
+    )
+  );
+
+-- 3. blocks: only you can see or change your own block list
+create table public.blocks (
+  blocker uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  blocked uuid not null references auth.users (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (blocker, blocked),
+  check (blocker <> blocked)
+);
+alter table public.blocks enable row level security;
+
+create policy "You can see your blocks" on public.blocks
+  for select to authenticated using (blocker = auth.uid());
+create policy "You can block" on public.blocks
+  for insert to authenticated with check (blocker = auth.uid());
+create policy "You can unblock" on public.blocks
+  for delete to authenticated using (blocker = auth.uid());
+
+
+-- =====================================================================
+-- PART P: chat reactions + "Seen" (added Nov 29)
+-- - Reactions: one emoji per person per message (like Instagram);
+--   reacting again with another emoji swaps it.
+-- - chat_reads: when each person last looked at the chat, so we can show
+--   "Seen by Meow" under your latest message.
+-- =====================================================================
+
+-- 1. reactions
+create table public.message_reactions (
+  message_id uuid not null references public.messages (id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  emoji text not null check (char_length(emoji) between 1 and 16),
+  created_at timestamptz not null default now(),
+  primary key (message_id, user_id)
+);
+
+-- "is this message in one of my households?" (used by the rules below)
+create function public.can_see_message(mid uuid)
+returns boolean
+language sql
+security definer set search_path = ''
+stable
+as $$
+  select exists (
+    select 1 from public.messages m
+    where m.id = mid and public.is_household_member(m.household_id)
+  );
+$$;
+
+alter table public.message_reactions enable row level security;
+
+create policy "Roommates can see reactions" on public.message_reactions
+  for select to authenticated using (public.can_see_message(message_id));
+create policy "You can react" on public.message_reactions
+  for insert to authenticated
+  with check (user_id = auth.uid() and public.can_see_message(message_id));
+create policy "You can change your reaction" on public.message_reactions
+  for update to authenticated
+  using (user_id = auth.uid())
+  with check (user_id = auth.uid() and public.can_see_message(message_id));
+create policy "You can remove your reaction" on public.message_reactions
+  for delete to authenticated using (user_id = auth.uid());
+
+-- 2. "seen": when did each person last open the chat?
+create table public.chat_reads (
+  household_id uuid not null references public.households (id) on delete cascade,
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  last_read_at timestamptz not null default now(),
+  primary key (household_id, user_id)
+);
+alter table public.chat_reads enable row level security;
+
+create policy "Roommates can see who read" on public.chat_reads
+  for select to authenticated using (public.is_household_member(household_id));
+create policy "You can mark read" on public.chat_reads
+  for insert to authenticated
+  with check (user_id = auth.uid() and public.is_household_member(household_id));
+create policy "You can update your read" on public.chat_reads
+  for update to authenticated
+  using (user_id = auth.uid())
+  with check (user_id = auth.uid() and public.is_household_member(household_id));
+
+-- 3. live updates for both
+alter publication supabase_realtime add table public.message_reactions;
+alter publication supabase_realtime add table public.chat_reads;
+
+
+-- =====================================================================
+-- PART Q: pinned message (added Nov 29)
+-- - One pinned message per house, shown as a bar at the top of the chat.
+-- - Anyone in the house can pin or unpin. A pin lasts 24 hours, 7 days
+--   or 30 days (expires_at), like WhatsApp.
+-- - Pinning a new message replaces the old pin. Unsending the message
+--   removes its pin too.
+-- =====================================================================
+
+-- 1. the pin (household_id is the key, so there's only ever one per house)
+create table public.chat_pins (
+  household_id uuid primary key references public.households (id) on delete cascade,
+  message_id uuid not null references public.messages (id) on delete cascade,
+  pinned_by uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  pinned_at timestamptz not null default now(),
+  expires_at timestamptz not null
+    check (expires_at > pinned_at and expires_at <= pinned_at + interval '31 days')
+);
+
+-- "is this message in that house?" so nobody can pin a message from somewhere else
+create function public.message_in_household(mid uuid, hid uuid)
+returns boolean
+language sql
+security definer set search_path = ''
+stable
+as $$
+  select exists (select 1 from public.messages m where m.id = mid and m.household_id = hid);
+$$;
+
+-- 2. rules: roommates only
+alter table public.chat_pins enable row level security;
+
+create policy "Roommates can see the pin" on public.chat_pins
+  for select to authenticated using (public.is_household_member(household_id));
+create policy "Roommates can pin" on public.chat_pins
+  for insert to authenticated
+  with check (
+    pinned_by = auth.uid()
+    and public.is_household_member(household_id)
+    and public.message_in_household(message_id, household_id)
+  );
+create policy "Roommates can change the pin" on public.chat_pins
+  for update to authenticated
+  using (public.is_household_member(household_id))
+  with check (
+    pinned_by = auth.uid()
+    and public.is_household_member(household_id)
+    and public.message_in_household(message_id, household_id)
+  );
+create policy "Roommates can unpin" on public.chat_pins
+  for delete to authenticated using (public.is_household_member(household_id));
+
+-- 3. live updates
+alter publication supabase_realtime add table public.chat_pins;
+
+-- =====================================================================
+-- PART R: "Meow is typing…" stays inside the house (added Nov 29)
+-- Typing signals go through a private live channel named
+-- "typing:<household id>". These rules make sure only people in that
+-- house can listen to it or send on it.
+-- =====================================================================
+
+-- 1. is this a typing channel for a house I'm in?
+create function public.can_use_typing_channel(topic text)
+returns boolean
+language plpgsql
+security definer set search_path = ''
+stable
+as $$
+declare
+  hid uuid;
+begin
+  if topic not like 'typing:%' then
+    return false;
+  end if;
+  begin
+    hid := substring(topic from 8)::uuid;
+  exception when others then
+    return false; -- not a real house id
+  end;
+  return public.is_household_member(hid);
+end;
+$$;
+
+-- 2. listen + send rules
+create policy "Roommates can see typing" on realtime.messages
+  for select to authenticated
+  using (realtime.messages.extension = 'broadcast'
+    and public.can_use_typing_channel(realtime.topic()));
+
+create policy "Roommates can send typing" on realtime.messages
+  for insert to authenticated
+  with check (realtime.messages.extension = 'broadcast'
+    and public.can_use_typing_channel(realtime.topic()));
