@@ -5,7 +5,9 @@
   unsend your own messages, report someone else's, and block a roommate
   (their messages get hidden for you). It also handles emoji reactions and
   "seen" (when each roommate last opened the chat), and the one pinned
-  message per house (pinned for 24 hours, 7 days or 30 days). Everything is
+  message per house (pinned for 24 hours, 7 days or 30 days). Messages
+  can be a photo or a video (with or without text), a voice message, or a
+  round video note. You can search the whole chat history. Everything is
   live, so new, edited and unsent messages, reactions, "seen" and the pin
   update right away.
 */
@@ -13,6 +15,9 @@ import { useCallback, useEffect, useId, useState } from 'react';
 
 import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
+import type { Note } from '@/components/video-note-camera';
+import type { Voice } from '@/hooks/use-voice-recorder';
+import { deletePhoto, MAX_BYTES, type Media, uploadFile, videoThumb } from '@/lib/photos';
 import { supabase } from '@/lib/supabase';
 
 export type Message = {
@@ -22,7 +27,26 @@ export type Message = {
   created_at: string;
   reply_to: string | null; // the message this one answers
   edited_at: string | null; // set by the database when the text changes
+  image_path: string | null; // a photo, if there is one (see lib/photos.ts)
+  image_width: number | null;
+  image_height: number | null;
+  media_path: string | null; // a video / voice message / video note file
+  media_kind: 'video' | 'voice' | 'video_note' | null;
+  duration_ms: number | null;
+  waveform: number[] | null; // voice messages: 48 bars, 0-100
 };
+
+// something to send that isn't just text
+export type Outgoing = Media | ({ kind: 'voice' } & Voice) | ({ kind: 'note' } & Note);
+
+// short text for a message, for quotes, the pin bar and search
+export function previewText(m: Pick<Message, 'body' | 'image_path' | 'media_kind'>) {
+  if (m.body) return m.body;
+  if (m.media_kind === 'voice') return '🎤 Voice message';
+  if (m.media_kind === 'video_note') return '⏺ Video message';
+  if (m.media_kind === 'video') return '📹 Video';
+  return m.image_path ? '📷 Photo' : '';
+}
 
 export type ReportReason = 'spam' | 'harassment' | 'other';
 export type Reaction = { message_id: string; user_id: string; emoji: string };
@@ -35,7 +59,8 @@ export type Pin = {
   user_id: string;
 };
 
-const COLUMNS = 'id, user_id, body, created_at, reply_to, edited_at';
+const COLUMNS =
+  'id, user_id, body, created_at, reply_to, edited_at, image_path, image_width, image_height, media_path, media_kind, duration_ms, waveform';
 
 export function useMessages() {
   const { household } = useHousehold();
@@ -102,12 +127,15 @@ export function useMessages() {
     if (!householdId) return;
     const { data } = await supabase
       .from('chat_pins')
-      .select('message_id, pinned_by, expires_at, messages(body, user_id)')
+      .select('message_id, pinned_by, expires_at, messages(body, user_id, image_path, media_kind)')
       .eq('household_id', householdId)
       .gt('expires_at', new Date().toISOString())
       .maybeSingle();
-    const msg = data?.messages as unknown as { body: string; user_id: string } | null;
-    setPin(data && msg ? { ...data, body: msg.body, user_id: msg.user_id } : null);
+    const msg = data?.messages as unknown as
+      | (Pick<Message, 'body' | 'image_path' | 'media_kind'> & { user_id: string })
+      | null;
+    const body = msg ? previewText(msg) : '';
+    setPin(data && msg ? { ...data, body, user_id: msg.user_id } : null);
   }
 
   useEffect(() => {
@@ -192,10 +220,78 @@ export function useMessages() {
     return error;
   }
 
-  // 4. unsend one of mine
+  // 2b. send a photo, video, voice message or video note (text optional):
+  //     upload the file(s) first, then the message
+  async function sendMedia(out: Outgoing, caption: string, replyTo: string | null = null) {
+    if (!householdId) return 'no house';
+    if (out.kind === 'video' && out.size && out.size > MAX_BYTES) return 'too big';
+    const row: Record<string, unknown> = {
+      body: caption.trim(),
+      household_id: householdId,
+      reply_to: replyTo,
+    };
+    let files: (string | null)[] = [];
+    if (out.kind === 'photo') {
+      files = [await uploadFile(householdId, out.uri)];
+      Object.assign(row, {
+        image_path: files[0],
+        image_width: out.width,
+        image_height: out.height,
+      });
+    } else if (out.kind === 'voice') {
+      files = [await uploadFile(householdId, out.uri)];
+      Object.assign(row, {
+        media_path: files[0],
+        media_kind: 'voice',
+        duration_ms: Math.round(out.durationMs),
+        waveform: out.waveform,
+      });
+    } else {
+      // videos + video notes: a preview picture and the video itself
+      const thumb = await videoThumb(out.uri);
+      files = await Promise.all([
+        uploadFile(householdId, thumb.uri),
+        uploadFile(householdId, out.uri),
+      ]);
+      Object.assign(row, {
+        image_path: files[0],
+        image_width: thumb.width,
+        image_height: thumb.height,
+        media_path: files[1],
+        media_kind: out.kind === 'note' ? 'video_note' : 'video',
+        duration_ms: Math.round(out.durationMs),
+      });
+    }
+    if (files.some((f) => !f)) {
+      await deletePhoto(...files);
+      return 'upload failed';
+    }
+    const { data, error } = await supabase.from('messages').insert(row).select(COLUMNS).single();
+    if (data) upsertInList(data);
+    if (error) await deletePhoto(...files); // don't leave lonely files behind
+    return error ? error.message : null;
+  }
+
+  // 4. unsend one of mine (and delete its files)
   async function unsend(id: string) {
-    setMessages((list) => list.filter((m) => m.id !== id));
+    const m = messages.find((x) => x.id === id);
+    setMessages((list) => list.filter((x) => x.id !== id));
     await supabase.from('messages').delete().eq('id', id);
+    if (m) await deletePhoto(m.image_path, m.media_path);
+  }
+
+  // 4b. search the whole chat (not just the 100 loaded), newest first
+  async function search(text: string) {
+    const q = text.trim().replace(/[\\%_]/g, (c) => `\\${c}`);
+    if (!householdId || q.length < 2) return [];
+    const { data } = await supabase
+      .from('messages')
+      .select(COLUMNS)
+      .eq('household_id', householdId)
+      .ilike('body', `%${q}%`)
+      .order('created_at', { ascending: false })
+      .limit(50);
+    return (data ?? []).filter((m) => !blocked.includes(m.user_id));
   }
 
   // 5. report someone's message (we keep a copy of the text in case it's unsent)
@@ -281,6 +377,8 @@ export function useMessages() {
     loading,
     reload,
     send,
+    sendMedia,
+    search,
     edit,
     unsend,
     report,

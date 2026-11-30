@@ -1035,3 +1035,110 @@ create policy "Roommates can send typing" on realtime.messages
   for insert to authenticated
   with check (realtime.messages.extension = 'broadcast'
     and public.can_use_typing_channel(realtime.topic()));
+
+
+-- =====================================================================
+-- PART S: photos in the chat (added Nov 29)
+-- - Photos live in a PRIVATE storage bucket "chat-photos", in a folder
+--   per house: chat-photos/<household id>/<random id>.jpg
+-- - Only people in that house can see or add photos in its folder.
+--   Only the person who sent a photo can delete it (when they unsend).
+-- - A message can now be a photo with or without text.
+-- =====================================================================
+
+-- 1. messages: where the photo is + its size (so the bubble has the right
+--    shape before the photo loads)
+alter table public.messages
+  add column image_path text,
+  add column image_width int check (image_width > 0),
+  add column image_height int check (image_height > 0);
+
+-- text is optional now if there's a photo
+alter table public.messages drop constraint messages_body_check;
+alter table public.messages add constraint messages_body_check
+  check (char_length(body) <= 1000 and (char_length(trim(body)) >= 1 or image_path is not null));
+
+-- a message's photo has to be in that house's own folder
+alter table public.messages add constraint messages_image_in_house
+  check (image_path is null or image_path like household_id::text || '/%');
+
+-- 2. the private bucket (10 MB max, JPEG only)
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('chat-photos', 'chat-photos', false, 10485760, array['image/jpeg']);
+
+-- "is this file in the folder of a house I'm in?"
+create function public.can_use_house_folder(path text)
+returns boolean
+language plpgsql
+security definer set search_path = ''
+stable
+as $$
+declare
+  hid uuid;
+begin
+  begin
+    hid := split_part(path, '/', 1)::uuid;
+  exception when others then
+    return false; -- not a real house folder
+  end;
+  return public.is_household_member(hid);
+end;
+$$;
+
+-- 3. rules for the photo files
+create policy "Roommates can see house photos" on storage.objects
+  for select to authenticated
+  using (bucket_id = 'chat-photos' and public.can_use_house_folder(name));
+
+create policy "Roommates can add house photos" on storage.objects
+  for insert to authenticated
+  with check (bucket_id = 'chat-photos' and public.can_use_house_folder(name));
+
+create policy "You can delete your own photos" on storage.objects
+  for delete to authenticated
+  using (bucket_id = 'chat-photos' and owner_id = auth.uid()::text);
+
+
+-- =====================================================================
+-- PART T: videos, voice messages and video notes in the chat (added Nov 29)
+-- - A message can now carry one media file: a video, a voice message or a
+--   round video note. It lives in the same private bucket as photos, in
+--   the house's folder, with the same rules (only roommates can see it).
+-- - For videos and video notes, image_path holds a little preview picture
+--   (the first frame), so the bubble shows something right away.
+-- - Voice messages keep their length and a small waveform (up to 64 bars,
+--   each 0-100) so the bubble can draw it without downloading the audio.
+-- =====================================================================
+
+-- 1. messages: the media file, what kind it is, how long, and the waveform
+alter table public.messages
+  add column media_path text,
+  add column media_kind text check (media_kind in ('video', 'voice', 'video_note')),
+  add column duration_ms int check (duration_ms between 0 and 600000),
+  add column waveform smallint[] check (
+    waveform is null
+    or (array_length(waveform, 1) <= 64 and 0 <= all (waveform) and 100 >= all (waveform))
+  );
+
+-- a file always says what kind it is (and a kind always has a file)
+alter table public.messages add constraint messages_media_kind_matches
+  check ((media_path is null) = (media_kind is null));
+
+-- the file has to be in that house's own folder
+alter table public.messages add constraint messages_media_in_house
+  check (media_path is null or media_path like household_id::text || '/%');
+
+-- text is optional if there's a photo OR a media file
+alter table public.messages drop constraint messages_body_check;
+alter table public.messages add constraint messages_body_check
+  check (
+    char_length(body) <= 1000
+    and (char_length(trim(body)) >= 1 or image_path is not null or media_path is not null)
+  );
+
+-- 2. the bucket now also takes videos (iPhone .mov / .mp4) and voice (.m4a),
+--    up to 50 MB each
+update storage.buckets
+set file_size_limit = 52428800,
+    allowed_mime_types = array['image/jpeg', 'video/mp4', 'video/quicktime', 'audio/mp4', 'audio/m4a', 'audio/x-m4a']
+where id = 'chat-photos';
