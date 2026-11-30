@@ -1,9 +1,15 @@
 /*
   Chore sheet: the card that slides up to add a new chore OR view/edit one.
   - Tap + on Tasks       -> empty form, "New chore", button says Add.
+  - A DONE chore (ⓘ) -> read-only: its title, note and history, plus Close.
   - Edit a chore (pencil) -> form filled in, button says Save, and at the
                             bottom its history ("Added by Meow, 2d ago")
-                            and a red "Delete chore" pill.
+                            and a red "Delete chore" pill. The history also
+                            shows who did the SAME chore before ("Vacuum"
+                            done by Meow last week), with "See full history".
+  New chore: under the title, small pills with the house's usual chores
+  (titles that START with what you type, most-done first). One tap fills
+  the title and last time's effort, and its history stays together.
   Fields: title (required), note, who (or anyone), urgency, effort, when.
   Points are hidden here, so nobody picks Big just for points:
     points = size (Quick 1, Medium 2, Big 3) + 1 bonus if it's Urgent.
@@ -13,7 +19,7 @@
   The parent screen does the actual saving/deleting.
 */
 import { SymbolView, type SFSymbol } from 'expo-symbols';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -25,14 +31,16 @@ import {
   View,
 } from 'react-native';
 
-import { ActionSheet, type SheetSpec } from '@/components/action-sheet';
 import { Chip } from '@/components/chip';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Fonts, Spacing } from '@/constants/theme';
 import type { Chore, NewChore, Roommate, Urgency } from '@/hooks/use-chores';
+import { useHousehold } from '@/hooks/use-household';
+import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
 import { daysFromToday, friendlyDue, timeAgo } from '@/lib/dates';
+import { supabase } from '@/lib/supabase';
 import { guessPoints } from '@/lib/effort-guess';
 
 type Props = {
@@ -76,6 +84,9 @@ export function ChoreSheet({
 }: Props) {
   const theme = useTheme();
   const isEditing = chore !== null;
+  const myId = useSession().session?.user.id;
+  const { household } = useHousehold();
+  const isAdmin = household?.role === 'owner' || household?.role === 'admin';
 
   // 1. form state, starting from the chore we're editing (or blank for a new one).
   //    The parent gives this sheet a new "key" per chore, so it starts fresh each time.
@@ -95,13 +106,84 @@ export function ChoreSheet({
   // typing the title also guesses the size
   function changeTitle(text: string) {
     setTitle(text);
+    setDupError('');
     if (pickedSize) return;
     const guess = guessPoints(text);
     if (guess) setPoints(guess);
     setGuessed(guess !== null);
   }
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<SheetSpec | null>(null);
+  const [dupError, setDupError] = useState(''); // "already on the list", under the title
+  const [armDelete, setArmDelete] = useState(false); // delete needs two taps
+  // a finished chore just shows its story (nobody edits what's already done)
+  const readOnly = !!chore?.done_at;
+
+  // every time this chore (same title) was done in the house, newest first
+  const [past, setPast] = useState<{ id: string; done_by: string | null; done_at: string }[]>([]);
+  const [showAllPast, setShowAllPast] = useState(false);
+  useEffect(() => {
+    if (!chore) return;
+    // same title, any capitals ("vacuum" = "Vacuum"); \ % _ are escaped so they match as letters
+    const title = chore.title.trim().replace(/[\\%_]/g, (c) => `\\${c}`);
+    supabase
+      .from('chores')
+      .select('id, done_by, done_at')
+      .ilike('title', title)
+      .not('done_at', 'is', null)
+      .order('done_at', { ascending: false })
+      .limit(50)
+      .then(({ data }) => setPast(data ?? []));
+  }, [chore]);
+  // the house's usual chores (most often added), for one-tap pills on a NEW chore.
+  // Each remembers how big it was last time, so picking it fills that in too.
+  type Usual = { title: string; n: number; size: number; urgency: Urgency; open: boolean };
+  const [usuals, setUsuals] = useState<Usual[]>([]);
+  useEffect(() => {
+    if (chore) return;
+    supabase
+      .from('chores')
+      .select('title, points, urgency, done_at')
+      .order('created_at', { ascending: false }) // newest first = "last time" wins
+      .limit(300)
+      .then(({ data }) => {
+        const byKey = new Map<string, Usual>();
+        for (const c of data ?? []) {
+          const key = c.title.trim().toLowerCase();
+          const seen = byKey.get(key);
+          if (seen) {
+            seen.n += 1;
+            if (!c.done_at) seen.open = true;
+          } else
+            byKey.set(key, {
+              title: c.title.trim(),
+              n: 1,
+              size: Math.min(3, Math.max(1, c.points - (c.urgency === 'urgent' ? URGENT_BONUS : 0))),
+              urgency: c.urgency,
+              open: !c.done_at, // already on the to-do list right now
+            });
+        }
+        setUsuals([...byKey.values()].sort((x, y) => y.n - x.n));
+      });
+  }, [chore]);
+
+  // pills: titles that START with what you typed ("v" -> Vacuum, Vacuum kitchen,
+  // not "Kitchen vacuum"), most-done first, hidden once it matches exactly
+  const typed = title.trim().toLowerCase();
+  const usualPills = usuals
+    .filter((u) => !u.open) // skip ones already on the list, no doubles
+    .filter((u) => u.title.toLowerCase().startsWith(typed) && u.title.toLowerCase() !== typed)
+    .slice(0, 6);
+
+  // tap a pill: the title AND last time's effort
+  function pickUsual(u: Usual) {
+    setTitle(u.title);
+    setPoints(u.size);
+    setPickedSize(true);
+    setGuessed(false);
+  }
+
+  // earlier times = all of them except this exact chore
+  const earlier = past.filter((p) => p.id !== chore?.id);
 
   // 2. save (add or edit)
   async function handleSave() {
@@ -115,6 +197,12 @@ export function ChoreSheet({
       points: pointsFor(points, urgency),
     });
     setBusy(false);
+    // 23505 = the database's no-doubles rule (partZ3.sql)
+    if (error && (error as { code?: string }).code === '23505') {
+      return setDupError(
+        `"${title.trim()}" is already on the list. Finish that one first, or give this one its own name, like "${title.trim()} bedroom".`,
+      );
+    }
     if (error) return Alert.alert('Oops', "Couldn't save that chore. Try again?");
     // a new chore was added: clear the form so the next one starts blank
     if (!isEditing) {
@@ -130,24 +218,17 @@ export function ChoreSheet({
     onClose();
   }
 
-  // 3. delete (only when editing), with an "are you sure?"
+  // 3. delete (only when editing): first tap arms it, second tap deletes.
+  //    (No pop-up on top of this card: iPhone gets confused by two at once.)
   function handleDelete() {
     if (!chore) return;
-    setConfirm({
-      title: `Delete "${chore.title}"?`,
-      message: 'This removes it for everyone.',
-      options: [
-        {
-          label: 'Delete chore',
-          icon: 'trash',
-          destructive: true,
-          run: () => {
-            onDelete(chore.id);
-            onClose();
-          },
-        },
-      ],
-    });
+    if (!armDelete) {
+      setArmDelete(true);
+      setTimeout(() => setArmDelete(false), 3000); // changed your mind? it resets
+      return;
+    }
+    onDelete(chore.id);
+    onClose();
   }
 
   // 4. if the chore has a date that isn't one of our chips (like "Fri, Dec 5"),
@@ -174,10 +255,17 @@ export function ChoreSheet({
       <ThemedView style={styles.container}>
         {/* top bar: Cancel / title / Add or Save */}
         <View style={styles.topBar}>
-          <Pressable onPress={onClose} hitSlop={12}>
+          <Pressable onPress={onClose} hitSlop={12} disabled={readOnly} style={readOnly && styles.hidden}>
             <ThemedText themeColor="textSecondary">Cancel</ThemedText>
           </Pressable>
-          <ThemedText type="smallBold">{isEditing ? 'Chore' : 'New chore'}</ThemedText>
+          <ThemedText type="smallBold">
+            {readOnly ? 'Done chore' : isEditing ? 'Chore' : 'New chore'}
+          </ThemedText>
+          {readOnly ? (
+            <Pressable onPress={onClose} hitSlop={12}>
+              <ThemedText style={{ color: theme.accent, fontWeight: 700 }}>Close</ThemedText>
+            </Pressable>
+          ) : (
           <Pressable onPress={handleSave} disabled={!canSave} hitSlop={12}>
             {busy ? (
               <ActivityIndicator color={theme.accent} />
@@ -188,9 +276,26 @@ export function ChoreSheet({
               </ThemedText>
             )}
           </Pressable>
+          )}
         </View>
 
-        <ScrollView contentContainerStyle={styles.form} keyboardShouldPersistTaps="handled">
+        {/* drag the form down to close the keyboard, or tap Done on the bar above it */}
+        <ScrollView
+          contentContainerStyle={styles.form}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="interactive">
+          {/* a done chore: just what it was */}
+          {readOnly && chore && (
+            <View style={styles.summary}>
+              <ThemedText style={styles.summaryTitle}>{chore.title}</ThemedText>
+              {chore.description !== '' && (
+                <ThemedText themeColor="textSecondary">{chore.description}</ThemedText>
+              )}
+            </View>
+          )}
+
+          {!readOnly && (
+            <>
           <TextInput
             style={[inputStyle, styles.titleInput]}
             placeholder="What needs doing?"
@@ -200,6 +305,31 @@ export function ChoreSheet({
             maxLength={80}
             autoFocus={!isEditing}
           />
+          {dupError !== '' && (
+            <ThemedText type="small" style={{ color: theme.danger }}>
+              {dupError}
+            </ThemedText>
+          )}
+          {/* usual chores: small pills that wrap, tap to fill in */}
+          {!isEditing && usualPills.length > 0 && (
+            <View style={styles.pills}>
+              {usualPills.map((u) => (
+                <Pressable
+                  key={u.title}
+                  onPress={() => pickUsual(u)}
+                  style={({ pressed }) => [
+                    styles.pill,
+                    { backgroundColor: theme.backgroundElement },
+                    pressed && { opacity: 0.6 },
+                  ]}>
+                  <SymbolView name="arrow.counterclockwise" size={11} tintColor={theme.accent} />
+                  <ThemedText type="small" numberOfLines={1} style={styles.pillText}>
+                    {u.title}
+                  </ThemedText>
+                </Pressable>
+              ))}
+            </View>
+          )}
           <TextInput
             style={[inputStyle, styles.noteInput]}
             placeholder="Add a note (optional)"
@@ -208,6 +338,9 @@ export function ChoreSheet({
             onChangeText={setDescription}
             maxLength={500}
             multiline
+            // return closes the keyboard (the note still wraps onto more lines)
+            submitBehavior="blurAndSubmit"
+            returnKeyType="done"
           />
 
           <ThemedText type="smallBold" themeColor="textSecondary">
@@ -304,6 +437,9 @@ export function ChoreSheet({
             )}
           </View>
 
+            </>
+          )}
+
           {/* the chore's story + delete, sitting at the bottom of the sheet */}
           {chore && (
             <View style={styles.bottom}>
@@ -332,23 +468,54 @@ export function ChoreSheet({
                     when={timeAgo(chore.done_at)}
                   />
                 )}
+
+                {/* the same chore, done before: last time, or all of them */}
+                {earlier.length > 0 && (
+                  <>
+                    <View style={styles.historyDivider} />
+                    <ThemedText type="small" themeColor="textSecondary">
+                      Done {earlier.length} time{earlier.length === 1 ? '' : 's'} before
+                    </ThemedText>
+                    {(showAllPast ? earlier : earlier.slice(0, 1)).map((p) => (
+                      <HistoryLine
+                        key={p.id}
+                        icon="clock.arrow.circlepath"
+                        color={theme.textSecondary}
+                        text={p.done_by ? firstName(p.done_by) : 'A former roommate'}
+                        when={timeAgo(p.done_at)}
+                      />
+                    ))}
+                    {earlier.length > 1 && (
+                      <Pressable onPress={() => setShowAllPast(!showAllPast)} hitSlop={8}>
+                        <ThemedText type="smallBold" style={[styles.rounded, { color: theme.accent }]}>
+                          {showAllPast ? 'Show less' : `See full history (${earlier.length})`}
+                        </ThemedText>
+                      </Pressable>
+                    )}
+                  </>
+                )}
               </View>
-              <Pressable
-                onPress={handleDelete}
-                style={({ pressed }) => [
-                  styles.deleteButton,
-                  { borderColor: theme.danger },
-                  pressed && { opacity: 0.7 },
-                ]}>
-                <SymbolView name="trash" size={16} tintColor={theme.danger} />
-                <ThemedText style={[styles.rounded, { color: theme.danger, fontWeight: 700 }]}>
-                  Delete chore
-                </ThemedText>
-              </Pressable>
+              {/* a finished chore holds points, so only whoever did it, or the owner/an
+                  admin (to clean up point farming), can delete it */}
+              {(!readOnly || chore.done_by === myId || isAdmin) && (
+                <Pressable
+                  onPress={handleDelete}
+                  style={({ pressed }) => [
+                    styles.deleteButton,
+                    { borderColor: theme.danger },
+                    armDelete && { backgroundColor: theme.danger },
+                    pressed && { opacity: 0.7 },
+                  ]}>
+                  <SymbolView name="trash" size={16} tintColor={armDelete ? '#fff' : theme.danger} />
+                  <ThemedText
+                    style={[styles.rounded, { color: armDelete ? '#fff' : theme.danger, fontWeight: 700 }]}>
+                    {armDelete ? 'Tap again to delete' : 'Delete chore'}
+                  </ThemedText>
+                </Pressable>
+              )}
             </View>
           )}
         </ScrollView>
-        <ActionSheet spec={confirm} onClose={() => setConfirm(null)} />
       </ThemedView>
     </Modal>
   );
@@ -399,6 +566,7 @@ const styles = StyleSheet.create({
   bottom: { marginTop: 'auto', paddingTop: Spacing.four, gap: Spacing.three },
   history: { borderRadius: 20, padding: Spacing.three, gap: 12 },
   historyLine: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  historyDivider: { height: StyleSheet.hairlineWidth, backgroundColor: 'rgba(128,128,128,0.35)' },
   input: {
     borderRadius: Spacing.three,
     paddingHorizontal: Spacing.three,
@@ -408,6 +576,20 @@ const styles = StyleSheet.create({
   titleInput: { fontSize: 20, fontWeight: 600 },
   noteInput: { minHeight: 80, textAlignVertical: 'top' },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
+  hidden: { opacity: 0 },
+  summary: { gap: Spacing.two, paddingTop: Spacing.two },
+  summaryTitle: { fontSize: 24, lineHeight: 30, fontWeight: 800, fontFamily: Fonts.rounded },
+  pills: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: -Spacing.one },
+  pill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    maxWidth: '100%',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+  },
+  pillText: { fontWeight: 600, fontFamily: Fonts.rounded, flexShrink: 1 },
   deleteButton: {
     flexDirection: 'row',
     alignItems: 'center',

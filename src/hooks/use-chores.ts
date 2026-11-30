@@ -136,7 +136,15 @@ export function useChores() {
       sortChores(list.map((c) => (c.id === chore.id ? { ...c, ...changes } : c))),
     );
     const { error } = await supabase.from('chores').update(changes).eq('id', chore.id);
-    if (error) reload(); // didn't save, so put the screen back how it really is
+    if (error) {
+      reload(); // didn't save, so put the screen back how it really is
+      // undoing it while the same chore is already back on the list: that open
+      // one is the one to do, so this mistaken "done" just goes away
+      if (error.code === '23505') {
+        await supabase.from('chores').delete().eq('id', chore.id);
+        reload();
+      }
+    }
   }
 
   // 4. delete

@@ -11,10 +11,11 @@
     for the buyer, for a wrong tap.
   - Each thing shows up once: no 5 milks on the list, and no 3 milks in
     "Recently bought" (the database makes sure, see partX.sql).
-  - Long-press to remove something. No plain iPhone pop-ups, our own sheet.
+  - Swipe right = bought, a long swipe left = remove (with Undo for 4 seconds). Long-press removes too. No plain iPhone pop-ups, our own sheet.
   - The keyboard stays open for adding several things in a row; scroll the
     list or hit return on an empty box to close it.
 */
+import * as Haptics from 'expo-haptics';
 import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
 import {
@@ -27,14 +28,16 @@ import {
   View,
 } from 'react-native';
 
-import { ActionSheet, type SheetSpec, Toast } from '@/components/action-sheet';
+import { ActionSheet, type SheetSpec, Toast, type ToastSpec } from '@/components/action-sheet';
 import { Chip } from '@/components/chip';
+import { SwipeRow } from '@/components/swipe-row';
 import { ThemedText } from '@/components/themed-text';
 import { Spacing } from '@/constants/theme';
 import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
 import { type ShoppingItem, useShopping } from '@/hooks/use-shopping';
 import { useTheme } from '@/hooks/use-theme';
+import { useUndoDelete } from '@/hooks/use-undo-delete';
 import { timeAgo } from '@/lib/dates';
 import { itemKey, usuals, whoseTurn } from '@/lib/shopping-turns';
 
@@ -52,12 +55,23 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
   const [text, setText] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [sheet, setSheet] = useState<SheetSpec | null>(null);
-  const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
+  const [toast, setToast] = useState<ToastSpec | null>(null);
   const say = (text: string) => setToast({ text, key: Date.now() });
+  // removing waits 4 seconds (row hidden) so Undo can bring it back
+  const trash = useUndoDelete(removeItem);
+  function remove(item: ShoppingItem) {
+    trash.remove(item.id);
+    setToast({
+      text: `Removed ${item.name}`,
+      key: Date.now(),
+      action: { label: 'Undo', onPress: () => trash.undo(item.id) },
+    });
+  }
 
   // 1. split the list: what we need now vs. what was just bought
-  const needed = items.filter((i) => !i.bought_at);
-  const recentlyBought = items
+  const visible = items.filter((i) => !trash.hidden.includes(i.id));
+  const needed = visible.filter((i) => !i.bought_at);
+  const recentlyBought = visible
     .filter((i) => i.bought_at)
     .sort((a, b) => (a.bought_at! < b.bought_at! ? 1 : -1));
 
@@ -98,7 +112,7 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
     setSheet({
       title: `Remove "${item.name}"?`,
       options: [
-        { label: 'Remove', icon: 'trash', destructive: true, run: () => removeItem(item.id) },
+        { label: 'Remove', icon: 'trash', destructive: true, run: () => remove(item) },
       ],
     });
   }
@@ -130,9 +144,17 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
   function renderNeeded({ item }: { item: ShoppingItem }) {
     const info = whoseTurn(item.name, purchases, memberIds);
     const turns = household?.take_turns !== false;
+    // swipe right = bought, swipe left = remove
     return (
+      <SwipeRow
+        onDone={() => toggleBought(item)}
+        doneLabel="Bought"
+        onDelete={() => remove(item)}>
       <Pressable
-        onPress={() => toggleBought(item)}
+        onPress={() => {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          toggleBought(item);
+        }}
         onLongPress={() => confirmRemove(item)}
         style={[styles.row, { backgroundColor: theme.backgroundElement }]}>
         <SymbolView name="circle" size={26} tintColor={theme.textSecondary} />
@@ -156,6 +178,7 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
           )}
         </View>
       </Pressable>
+      </SwipeRow>
     );
   }
 

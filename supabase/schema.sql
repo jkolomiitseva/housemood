@@ -1481,3 +1481,30 @@ begin
   delete from public.households where id = hid;
 end;
 $$;
+
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART Z3: no doubles on the chore list
+-- ============================================================
+-- Like shopping: the same chore can't be on the to-do list twice
+-- ("Vacuum" and " vacuum" count as the same). Once it's done, adding it
+-- again is fine; that's how its history builds up.
+
+-- 1. tidy up: if a chore is open twice already, the newer ones get a
+--    number ("Vacuum (2)") instead of being deleted
+with dupes as (
+  select id, row_number() over (
+    partition by household_id, lower(trim(title)) order by created_at, id
+  ) as n
+  from public.chores
+  where done_at is null
+)
+update public.chores c
+set title = left(trim(c.title), 74) || ' (' || d.n || ')'
+from dupes d
+where c.id = d.id and d.n > 1;
+
+-- 2. from now on the database refuses a second open one
+create unique index chores_no_doubles
+  on public.chores (household_id, lower(trim(title)))
+  where done_at is null;

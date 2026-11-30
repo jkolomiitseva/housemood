@@ -4,7 +4,8 @@
   the choices (with little icons, red for the scary ones), and Cancel.
   Used for: tapping an address/phone/date, Unsend?, Block?, Unpin?, message
   info, "allow the camera in Settings", and so on.
-  Toast: a little pill that says something for 2 seconds ("Copied").
+  Toast: a little pill that says something for 2 seconds ("Copied"),
+  or 4 seconds with a button ("Deleted Dishes · Undo").
 */
 import { type SFSymbol, SymbolView } from 'expo-symbols';
 import { useEffect, useState } from 'react';
@@ -94,26 +95,42 @@ export function ActionSheet({ spec, onClose }: { spec: SheetSpec | null; onClose
   );
 }
 
-// a little message that floats up for 2 seconds (a new key shows it again)
-export function Toast({ toast }: { toast: { text: string; key: number } | null }) {
+// a little message that floats up for 2 seconds (a new key shows it again).
+// With an action ("Undo") it stays 4 seconds and the button can be tapped.
+export type ToastSpec = { text: string; key: number; action?: { label: string; onPress: () => void } };
+
+export function Toast({ toast }: { toast: ToastSpec | null }) {
   const theme = useTheme();
-  const [shown, setShown] = useState<string | null>(null);
+  const [shown, setShown] = useState<ToastSpec | null>(null);
   useEffect(() => {
     if (!toast) return;
-    setShown(toast.text);
-    const t = setTimeout(() => setShown(null), 2000);
+    setShown(toast);
+    const t = setTimeout(() => setShown(null), toast.action ? 4000 : 2000);
     return () => clearTimeout(t);
   }, [toast]);
   if (!shown) return null;
   return (
-    <View pointerEvents="none" style={styles.toastWrap}>
+    <View pointerEvents="box-none" style={styles.toastWrap}>
       <Animated.View
+        key={shown.key}
         entering={FadeInDown.duration(180)}
         exiting={FadeOutDown.duration(180)}
         style={[styles.toast, { backgroundColor: theme.text }]}>
         <ThemedText type="small" style={{ color: theme.background }}>
-          {shown}
+          {shown.text}
         </ThemedText>
+        {shown.action && (
+          <Pressable
+            hitSlop={12}
+            onPress={() => {
+              shown.action?.onPress();
+              setShown(null);
+            }}>
+            <ThemedText type="smallBold" style={{ color: theme.accent }}>
+              {shown.action.label}
+            </ThemedText>
+          </Pressable>
+        )}
       </Animated.View>
     </View>
   );
@@ -136,5 +153,12 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   cancel: { height: 52, alignItems: 'center', justifyContent: 'center' },
   toastWrap: { position: 'absolute', left: 0, right: 0, bottom: 140, alignItems: 'center' },
-  toast: { paddingHorizontal: 16, paddingVertical: 9, borderRadius: 18 },
+  toast: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 18,
+  },
 });

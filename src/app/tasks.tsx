@@ -1,36 +1,47 @@
 /*
   Tasks tab: the household's chores and shopping list.
   A "Chores | Shopping" switch at the top picks which one you see.
-  Chores: to-do first (urgent and soonest due on top), then "Done this week",
-  newest first. Only the latest 3 show until you tap "Show all", so a busy
-  week never turns into a long scroll. Tap the header to fold it away.
+  Chores: to-do first (urgent and soonest due on top), then "Done this week":
+  ONE row per chore ("Dishes · done 3× · last by Meow 2h ago"), newest first,
+  latest 3 until "Show all". Tap a done row: Needs doing again (anyone, puts
+  a fresh copy on the list, the done one keeps its points in history),
+  See history, or Undo (only whoever did it, for a wrong tap).
+  Swipe a to-do chore right = done, a long swipe left = delete (like Reminders).
+  Every delete shows "Deleted Dishes · Undo" for 4 seconds before it's really gone.
   Tap a chore anywhere to mark it done (tap again to undo; only the person
   who finished it can), the pencil to edit it, long-press for Edit/Delete,
   pull down to refresh, and + to add a new one. Shopping is its own component.
   Roommates' changes show up live on both.
 */
+import * as Haptics from 'expo-haptics';
 import { SymbolView } from 'expo-symbols';
 import { useLocalSearchParams } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { ActionSheet, type SheetSpec, Toast } from '@/components/action-sheet';
+import { ActionSheet, type SheetSpec, Toast, type ToastSpec } from '@/components/action-sheet';
 import { ChoreSheet } from '@/components/chore-sheet';
 import { SegmentedControl } from '@/components/segmented-control';
 import { ShoppingList } from '@/components/shopping-list';
+import { SwipeRow } from '@/components/swipe-row';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { Fonts, Spacing } from '@/constants/theme';
 import { type Chore, useChores } from '@/hooks/use-chores';
 import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
-import { friendlyDue, isOverdue } from '@/lib/dates';
+import { useUndoDelete } from '@/hooks/use-undo-delete';
+import { friendlyDue, isOverdue, timeAgo } from '@/lib/dates';
 import { suggestAssignee } from '@/lib/fairness';
 
 // the list is the to-do chores, then one "Done this week" header, then (if open) the done ones
+// all the times one chore (same title) was done this week, newest first
+type DoneGroup = { key: string; latest: Chore; count: number };
+
 type ListItem =
   | { kind: 'chore'; chore: Chore }
+  | { kind: 'doneGroup'; group: DoneGroup }
   | { kind: 'doneHeader'; count: number }
   | { kind: 'showAll'; hidden: number };
 
@@ -50,7 +61,17 @@ export default function TasksScreen() {
   const { session } = useSession();
   const myId = session?.user.id;
   const [menu, setMenu] = useState<SheetSpec | null>(null);
-  const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
+  const [toast, setToast] = useState<ToastSpec | null>(null);
+  // deleting waits 4 seconds (row hidden) so Undo can bring it back
+  const trash = useUndoDelete(deleteChore);
+  function removeChore(chore: Chore) {
+    trash.remove(chore.id);
+    setToast({
+      text: `Deleted ${chore.title}`,
+      key: Date.now(),
+      action: { label: 'Undo', onPress: () => trash.undo(chore.id) },
+    });
+  }
 
   // 0. the Today tab can send us here opened on a side (?view=shopping)
   const { view, at } = useLocalSearchParams<{ view?: string; at?: string }>();
@@ -82,7 +103,7 @@ export default function TasksScreen() {
           label: 'Delete for everyone',
           icon: 'trash',
           destructive: true,
-          run: () => deleteChore(chore.id),
+          run: () => removeChore(chore),
         },
       ],
     });
@@ -90,28 +111,78 @@ export default function TasksScreen() {
 
   // 4. tap a chore = done (a little pill says it worked; points stay hidden)
   function tapChore(chore: Chore) {
-    if (chore.done_at && chore.done_by !== myId) {
-      return setToast({ text: `Only ${nameOf(chore.done_by)} can undo this`, key: Date.now() });
-    }
-    if (!chore.done_at) {
-      setToast({ text: `✓ ${chore.title} done. Nice!`, key: Date.now() });
-    }
-    toggleDone(chore); // undo only works for whoever finished it (the database checks too)
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); // a happy little buzz
+    setToast({ text: `✓ ${chore.title} done. Nice!`, key: Date.now() });
+    toggleDone(chore);
+  }
+
+  // 4b. tap a done chore: again / history / undo (undo only for whoever did it)
+  function openDone(group: DoneGroup) {
+    const c = group.latest;
+    const alreadyOpen = todo.some((t) => t.title.trim().toLowerCase() === group.key);
+    setMenu({
+      title: c.title,
+      message: `Last done by ${c.done_by === myId ? 'you' : nameOf(c.done_by)} · ${timeAgo(c.done_at!)}`,
+      options: [
+        ...(alreadyOpen
+          ? []
+          : [
+              {
+                label: 'Needs doing again',
+                icon: 'arrow.counterclockwise' as const,
+                run: async () => {
+                  const error = await addChore({
+                    title: c.title,
+                    description: c.description,
+                    assigned_to: null, // anyone, unless someone picks it
+                    urgency: c.urgency,
+                    due_date: null,
+                    points: c.points,
+                  });
+                  setToast({
+                    text: error ? "Couldn't add it. Try again?" : `${c.title} is back on the list`,
+                    key: Date.now(),
+                  });
+                },
+              },
+            ]),
+        { label: 'See history', icon: 'clock' as const, run: () => setSheet(c) },
+        ...(c.done_by === myId
+          ? [
+              {
+                label: "Undo, I didn't do it",
+                icon: 'arrow.uturn.backward' as const,
+                destructive: true,
+                run: () => toggleDone(c),
+              },
+            ]
+          : []),
+      ],
+    });
   }
 
   // 5. to-do first, then the folded "Done this week" part
-  const todo = chores.filter((c) => !c.done_at);
+  const visible = chores.filter((c) => !trash.hidden.includes(c.id));
+  const todo = visible.filter((c) => !c.done_at);
   // newest finished first
-  const done = chores
+  const done = visible
     .filter((c) => c.done_at)
     .sort((a, b) => (a.done_at! < b.done_at! ? 1 : -1));
-  const doneShown = allDone ? done : done.slice(0, DONE_PREVIEW);
+  // one row per chore title, so "Dishes" done 4 times is one tidy row
+  const groups: DoneGroup[] = [];
+  for (const c of done) {
+    const key = c.title.trim().toLowerCase();
+    const g = groups.find((x) => x.key === key);
+    if (g) g.count += 1;
+    else groups.push({ key, latest: c, count: 1 }); // first one seen = newest
+  }
+  const groupsShown = allDone ? groups : groups.slice(0, DONE_PREVIEW);
   const items: ListItem[] = [
     ...todo.map((c) => ({ kind: 'chore' as const, chore: c })),
     ...(done.length > 0 ? [{ kind: 'doneHeader' as const, count: done.length }] : []),
-    ...(showDone ? doneShown.map((c) => ({ kind: 'chore' as const, chore: c })) : []),
-    ...(showDone && done.length > doneShown.length
-      ? [{ kind: 'showAll' as const, hidden: done.length - doneShown.length }]
+    ...(showDone ? groupsShown.map((g) => ({ kind: 'doneGroup' as const, group: g })) : []),
+    ...(showDone && groups.length > groupsShown.length
+      ? [{ kind: 'showAll' as const, hidden: groups.length - groupsShown.length }]
       : []),
   ];
 
@@ -139,7 +210,41 @@ export default function TasksScreen() {
         </Pressable>
       );
     }
+    if (item.kind === 'doneGroup') return renderDone(item.group);
     return renderChore(item.chore);
+  }
+
+  // 5b. one done row: "Dishes · done 3× · last by Meow 2h ago"
+  function renderDone(g: DoneGroup) {
+    const c = g.latest;
+    const who = c.done_by === myId ? 'you' : nameOf(c.done_by);
+    const details =
+      g.count > 1
+        ? `Done ${g.count}× · last by ${who} ${timeAgo(c.done_at!)}`
+        : `Done by ${who} · ${timeAgo(c.done_at!)}`;
+    return (
+      <Pressable
+        onPress={() => openDone(g)}
+        style={({ pressed }) => [
+          styles.row,
+          { backgroundColor: theme.backgroundElement, opacity: pressed ? 0.5 : 0.65 },
+        ]}>
+        <SymbolView name="checkmark.circle.fill" size={28} tintColor={theme.success} />
+        <View style={styles.rowText}>
+          <ThemedText style={styles.doneTitle}>{c.title}</ThemedText>
+          <ThemedText type="small" themeColor="textSecondary">
+            {details}
+          </ThemedText>
+        </View>
+        <Pressable
+          onPress={() => setSheet(c)}
+          hitSlop={10}
+          accessibilityLabel={`History of ${c.title}`}
+          style={[styles.edit, { backgroundColor: theme.backgroundSelected }]}>
+          <SymbolView name="info" size={14} tintColor={theme.textSecondary} />
+        </Pressable>
+      </Pressable>
+    );
   }
 
   // 6. one chore row
@@ -150,7 +255,11 @@ export default function TasksScreen() {
       ? `Done by ${nameOf(item.done_by)}`
       : [nameOf(item.assigned_to), due].filter(Boolean).join(' · ');
 
+    // swipe right = done, swipe left = delete (like Reminders)
     return (
+      <SwipeRow
+        onDone={() => tapChore(item)}
+        onDelete={() => removeChore(item)}>
       <Pressable
         onPress={() => tapChore(item)}
         onLongPress={() => openMenu(item)}
@@ -186,17 +295,16 @@ export default function TasksScreen() {
           </View>
         )}
 
-        {/* pencil: edit without marking it done */}
-        {!done && (
-          <Pressable
-            onPress={() => setSheet(item)}
-            hitSlop={10}
-            accessibilityLabel={`Edit ${item.title}`}
-            style={[styles.edit, { backgroundColor: theme.backgroundSelected }]}>
-            <SymbolView name="pencil" size={14} tintColor={theme.textSecondary} />
-          </Pressable>
-        )}
+        {/* pencil: edit without marking it done (done chores: ⓘ to see their history) */}
+        <Pressable
+          onPress={() => setSheet(item)}
+          hitSlop={10}
+          accessibilityLabel={done ? `History of ${item.title}` : `Edit ${item.title}`}
+          style={[styles.edit, { backgroundColor: theme.backgroundSelected }]}>
+          <SymbolView name={done ? 'info' : 'pencil'} size={14} tintColor={theme.textSecondary} />
+        </Pressable>
       </Pressable>
+      </SwipeRow>
     );
   }
 
@@ -230,7 +338,9 @@ export default function TasksScreen() {
         ) : (
           <FlatList
             data={items}
-            keyExtractor={(i) => (i.kind === 'chore' ? i.chore.id : i.kind)}
+            keyExtractor={(i) =>
+              i.kind === 'chore' ? i.chore.id : i.kind === 'doneGroup' ? `done-${i.group.key}` : i.kind
+            }
             renderItem={renderItem}
             contentContainerStyle={styles.list}
             refreshing={refreshing}
@@ -259,7 +369,10 @@ export default function TasksScreen() {
         roommates={roommates}
         onClose={() => setSheet(null)}
         onSave={(changes) => (editing ? updateChore(editing.id, changes) : addChore(changes))}
-        onDelete={deleteChore}
+        onDelete={(id) => {
+          const chore = chores.find((c) => c.id === id);
+          if (chore) removeChore(chore);
+        }}
         suggestion={suggestAssignee(
           chores,
           roommates.map((r) => r.user_id),
