@@ -191,7 +191,7 @@ export default function ChatScreen() {
 
   // 0+. someone renamed the house: load the new name everywhere (header, Profile)
   useEffect(() => {
-    if (messages[0]?.event === 'renamed') refreshHouse();
+    if (messages[0]?.event) refreshHouse(); // renamed, or someone was removed
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [newestId]);
 
@@ -747,12 +747,13 @@ export default function ChatScreen() {
   //    grouped: name only on the first of a group, time only on the last.
   function renderMessage({ item, index }: { item: Message; index: number }) {
     // a line from the app itself ("Meow renamed the house to The Den"), centered, no bubble
-    if (item.event === 'renamed') {
+    if (item.event) {
       return (
         <View style={styles.eventWrap}>
           <View style={[styles.eventPill, { backgroundColor: theme.backgroundElement }]}>
             <ThemedText type="small" themeColor="textSecondary" style={styles.eventText}>
-              {item.user_id === myId ? 'You' : nameOf(item.user_id)} renamed the house to{' '}
+              {item.user_id === myId ? 'You' : nameOf(item.user_id)}
+              {item.event === 'renamed' ? ' renamed the house to ' : ' removed '}
               <ThemedText type="smallBold">{item.body}</ThemedText>
             </ThemedText>
           </View>

@@ -1382,3 +1382,102 @@ $$;
 create trigger before_shopping_item_added
   before insert on public.shopping_items
   for each row execute function public.replace_bought_item();
+
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART Y: "Your home" settings, part 2
+-- ============================================================
+-- 1. set_member_role(): the OWNER can make someone an admin, or a member again.
+-- 2. remove_member(): the owner can remove anyone; an admin can remove
+--    members (not the owner, not other admins). Like leaving: their
+--    unfinished chores go back to "anyone" and their vibe goes away.
+--    The chat gets a line: "Julia removed Meow", so it's never secret.
+
+-- chat lines can now also be "removed"
+alter table public.messages drop constraint messages_event_check;
+alter table public.messages
+  add constraint messages_event_check check (event in ('renamed', 'removed'));
+
+-- 1. roles (owner only)
+create function public.set_member_role(target uuid, new_role text)
+returns void
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  hid uuid;
+begin
+  if new_role not in ('admin', 'member') then
+    raise exception 'Role must be admin or member';
+  end if;
+  select household_id into hid from public.household_members
+  where user_id = auth.uid() and role = 'owner' limit 1;
+  if hid is null then
+    raise exception 'Only the owner can change roles';
+  end if;
+
+  update public.household_members set role = new_role
+  where household_id = hid and user_id = target and role <> 'owner';
+end;
+$$;
+
+-- 2. remove someone
+create function public.remove_member(target uuid)
+returns void
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  me public.household_members;
+  them public.household_members;
+  their_name text;
+begin
+  select * into me from public.household_members where user_id = auth.uid() limit 1;
+  select * into them from public.household_members
+  where household_id = me.household_id and user_id = target;
+
+  if them.user_id is null or target = auth.uid() then
+    raise exception 'That person is not in your house';
+  end if;
+  -- owner: anyone. admin: only members.
+  if not (me.role = 'owner' or (me.role = 'admin' and them.role = 'member')) then
+    raise exception 'You can''t remove this person';
+  end if;
+
+  -- tidy up like leaving does
+  update public.chores set assigned_to = null
+  where household_id = me.household_id and assigned_to = target and done_at is null;
+  delete from public.vibes where household_id = me.household_id and user_id = target;
+  delete from public.household_members where household_id = me.household_id and user_id = target;
+
+  -- the chat line (body = their name, read now while we still know it)
+  select coalesce(nullif(trim(display_name), ''), 'a roommate') into their_name
+  from public.profiles where id = target;
+  insert into public.messages (household_id, user_id, body, event)
+  values (me.household_id, auth.uid(), their_name, 'removed');
+end;
+$$;
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART Z: delete the house (owner only)
+-- ============================================================
+-- Deletes the house and EVERYTHING in it for everyone: members, chores,
+-- shopping, chat, vibes (they all "cascade" from households).
+-- Only the owner can do it. Admins can't, because it can't be undone.
+
+create function public.delete_household()
+returns void
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  hid uuid;
+begin
+  select household_id into hid from public.household_members
+  where user_id = auth.uid() and role = 'owner' limit 1;
+  if hid is null then
+    raise exception 'Only the owner can delete the house';
+  end if;
+  delete from public.households where id = hid;
+end;
+$$;

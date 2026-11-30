@@ -3,11 +3,15 @@
   with you. Slides up from the bottom (tap outside to close).
   Each person: avatar, name, Owner/Admin badge, their vibe this week
   (in the vibe's color) and when they joined.
-  (Making admins and removing people comes in Your home part 2.)
+  The owner can tap someone to make them an admin (or remove admin).
+  The owner can remove anyone, an admin can remove members. Removing asks
+  twice, and the chat shows who removed whom (see partY.sql).
 */
-import { useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { SymbolView } from 'expo-symbols';
+import { useCallback, useEffect, useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 
+import { ActionSheet, type SheetOption, type SheetSpec, Toast } from '@/components/action-sheet';
 import { Avatar } from '@/components/avatar';
 import { BottomSheet } from '@/components/bottom-sheet';
 import { ThemedText } from '@/components/themed-text';
@@ -29,31 +33,108 @@ type Props = {
   roommates: Roommate[]; // for names
   vibes: Vibe[]; // this week's vibes
   myId: string | undefined;
+  myRole: Role;
+  onChanged: () => void; // someone was removed: reload names on Profile
 };
 
 export function RoommatesSheet({ open, onClose, ...rest }: Props) {
   return <BottomSheet open={open} onClose={onClose}>{() => <List {...rest} />}</BottomSheet>;
 }
 
-function List({ houseName, houseId, roommates, vibes, myId }: Omit<Props, 'open' | 'onClose'>) {
+function List({
+  houseName,
+  houseId,
+  roommates,
+  vibes,
+  myId,
+  myRole,
+  onChanged,
+}: Omit<Props, 'open' | 'onClose'>) {
   const theme = useTheme();
   const screen = useWindowDimensions();
   const [members, setMembers] = useState<Member[]>([]);
+  const [sheet, setSheet] = useState<SheetSpec | null>(null);
+  const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
+  const say = (text: string) => setToast({ text, key: Date.now() });
 
   // 1. who lives here, their role and when they joined (owner first, then by join date)
-  useEffect(() => {
-    supabase
+  const load = useCallback(async () => {
+    const { data } = await supabase
       .from('household_members')
       .select('user_id, role, joined_at')
       .eq('household_id', houseId)
-      .order('joined_at')
-      .then(({ data }) => {
-        const order = { owner: 0, admin: 1, member: 2 };
-        setMembers((data ?? []).sort((a, b) => order[a.role as Role] - order[b.role as Role]));
-      });
+      .order('joined_at');
+    const order = { owner: 0, admin: 1, member: 2 };
+    setMembers((data ?? []).sort((a, b) => order[a.role as Role] - order[b.role as Role]));
   }, [houseId]);
+  useEffect(() => {
+    load();
+  }, [load]);
 
   const nameOf = (id: string) => roommates.find((r) => r.user_id === id)?.display_name || 'Roommate';
+  const first = (id: string) => nameOf(id).split(' ')[0];
+
+  // 2. what can I do to this person? owner: role + remove. admin: remove members.
+  function canRemove(m: Member) {
+    return m.user_id !== myId && (myRole === 'owner' || (myRole === 'admin' && m.role === 'member'));
+  }
+  function canChangeRole(m: Member) {
+    return myRole === 'owner' && m.user_id !== myId && m.role !== 'owner';
+  }
+
+  // 3. tap someone -> our own sheet with the choices
+  function openPerson(m: Member) {
+    const options: SheetOption[] = [];
+    if (canChangeRole(m)) {
+      options.push(
+        m.role === 'admin'
+          ? { label: 'Remove admin', icon: 'star.slash', run: () => setRole(m, 'member') }
+          : { label: 'Make admin', icon: 'star', run: () => setRole(m, 'admin') },
+      );
+    }
+    if (canRemove(m)) {
+      options.push({
+        label: `Remove ${first(m.user_id)}`,
+        icon: 'person.badge.minus',
+        destructive: true,
+        run: () => setTimeout(() => confirmRemove(m), 300), // second sheet after the first is gone
+      });
+    }
+    setSheet({
+      title: nameOf(m.user_id),
+      message: m.role === 'admin' ? 'Admins can remove members and reset the invite code.' : undefined,
+      options,
+    });
+  }
+
+  async function setRole(m: Member, role: 'admin' | 'member') {
+    const { error } = await supabase.rpc('set_member_role', { target: m.user_id, new_role: role });
+    if (error) return say("Couldn't change that. Try again?");
+    say(role === 'admin' ? `${first(m.user_id)} is now an admin` : `${first(m.user_id)} is no longer an admin`);
+    load();
+  }
+
+  // 4. removing asks once more, it's a big deal
+  function confirmRemove(m: Member) {
+    setSheet({
+      title: `Remove ${first(m.user_id)} from ${houseName}?`,
+      message: 'Their open chores go back to "anyone". Everyone sees in the chat that you removed them.',
+      options: [
+        {
+          label: 'Remove',
+          icon: 'person.badge.minus',
+          destructive: true,
+          run: async () => {
+            const { error } = await supabase.rpc('remove_member', { target: m.user_id });
+            if (error) return say("Couldn't remove them. Try again?");
+            say(`${first(m.user_id)} was removed`);
+            load();
+            onChanged();
+          },
+        },
+      ],
+    });
+  }
 
   return (
     <View style={styles.wrap}>
@@ -73,7 +154,15 @@ function List({ houseName, houseId, roommates, vibes, myId }: Omit<Props, 'open'
             day: 'numeric',
           });
           return (
-            <View key={m.user_id} style={[styles.row, { backgroundColor: theme.backgroundElement }]}>
+            <Pressable
+              key={m.user_id}
+              disabled={!canRemove(m) && !canChangeRole(m)}
+              onPress={() => openPerson(m)}
+              style={({ pressed }) => [
+                styles.row,
+                { backgroundColor: theme.backgroundElement },
+                pressed && { opacity: 0.7 },
+              ]}>
               <Avatar name={nameOf(m.user_id)} size={46} />
               <View style={styles.flex}>
                 <View style={styles.nameRow}>
@@ -102,10 +191,15 @@ function List({ houseName, houseId, roommates, vibes, myId }: Omit<Props, 'open'
                   </ThemedText>
                 </View>
               )}
-            </View>
+              {(canRemove(m) || canChangeRole(m)) && (
+                <SymbolView name="ellipsis" size={16} tintColor={theme.textSecondary} />
+              )}
+            </Pressable>
           );
         })}
       </ScrollView>
+      <ActionSheet spec={sheet} onClose={() => setSheet(null)} />
+      <Toast toast={toast} />
     </View>
   );
 }

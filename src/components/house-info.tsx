@@ -6,6 +6,7 @@
   - Members: everyone in the house, who's the owner, when they joined.
   - Photos and Links ever sent in the chat. Tap a photo to see it big,
     tap a link to open it.
+  - At the very bottom: Leave house (asks first), like WhatsApp's Exit group.
 */
 import { SymbolView, type SFSymbol } from 'expo-symbols';
 import { useEffect, useRef, useState } from 'react';
@@ -21,6 +22,7 @@ import {
   View,
 } from 'react-native';
 
+import { ActionSheet, type SheetSpec } from '@/components/action-sheet';
 import { Avatar } from '@/components/avatar';
 import { PhotoThumb } from '@/components/chat-photo';
 import { PhotoViewer } from '@/components/photo-viewer';
@@ -28,6 +30,7 @@ import { SegmentedControl } from '@/components/segmented-control';
 import { ThemedText } from '@/components/themed-text';
 import { Spacing } from '@/constants/theme';
 import type { Roommate } from '@/hooks/use-chores';
+import { useHousehold } from '@/hooks/use-household';
 import type { Message } from '@/hooks/use-messages';
 import { useTheme } from '@/hooks/use-theme';
 import { timeAgo } from '@/lib/dates';
@@ -93,6 +96,28 @@ function Info({
   const [links, setLinks] = useState<Link[]>([]);
   const [tab, setTab] = useState<'photos' | 'links'>('photos');
   const [viewing, setViewing] = useState<Message | null>(null);
+  const [sheet, setSheet] = useState<SheetSpec | null>(null);
+  const { refresh } = useHousehold();
+
+  // leave: ask first, then close this card and let the app show the setup screen
+  function confirmLeave() {
+    setSheet({
+      title: `Leave ${household.name}?`,
+      message: "You'll need a new invite to come back. Your open chores go back to \"anyone\".",
+      options: [
+        {
+          label: 'Leave house',
+          icon: 'door.left.hand.open',
+          destructive: true,
+          run: async () => {
+            const { error } = await supabase.rpc('leave_household');
+            if (error) return;
+            closeThen(() => refresh());
+          },
+        },
+      ],
+    });
+  }
 
   const nameOf = (id: string) =>
     roommates.find((r) => r.user_id === id)?.display_name ?? 'Roommate';
@@ -288,7 +313,20 @@ function Info({
             Links sent in the chat show up here
           </ThemedText>
         )}
+
+        {/* leave, at the very bottom */}
+        <Pressable
+          onPress={confirmLeave}
+          style={({ pressed }) => [
+            styles.leave,
+            { backgroundColor: theme.backgroundElement },
+            pressed && { opacity: 0.7 },
+          ]}>
+          <SymbolView name="door.left.hand.open" size={18} tintColor={theme.danger} />
+          <ThemedText style={{ color: theme.danger, fontWeight: 700 }}>Leave house</ThemedText>
+        </Pressable>
       </ScrollView>
+      <ActionSheet spec={sheet} onClose={() => setSheet(null)} />
 
       {/* 8. a photo, full screen */}
       <PhotoViewer
@@ -303,6 +341,15 @@ function Info({
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
+  leave: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    height: 52,
+    borderRadius: 14,
+    marginTop: Spacing.five,
+  },
   topBar: { alignItems: 'flex-end', paddingHorizontal: Spacing.four, paddingTop: Spacing.three },
   content: { paddingHorizontal: Spacing.three, paddingBottom: Spacing.six },
   hero: { alignItems: 'center', gap: 2, marginBottom: Spacing.four },

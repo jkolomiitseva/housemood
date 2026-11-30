@@ -34,7 +34,7 @@ export type Message = {
   media_kind: 'video' | 'voice' | 'video_note' | null;
   duration_ms: number | null;
   waveform: number[] | null; // voice messages: 48 bars, 0-100
-  event: 'renamed' | null; // a line from the app itself, like "Meow renamed the house"
+  event: 'renamed' | 'removed' | null; // a line from the app itself, like "Meow renamed the house"
 };
 
 // something to send that isn't just text

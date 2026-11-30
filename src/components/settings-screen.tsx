@@ -16,7 +16,7 @@ import Animated, { SlideInLeft, SlideInRight } from 'react-native-reanimated';
 
 import { ActionSheet, type SheetSpec, Toast } from '@/components/action-sheet';
 import { EmailPage, NamePage, PasswordPage, PhonePage } from '@/components/settings-account';
-import { HouseNamePage } from '@/components/settings-home';
+import { DeleteHousePage, HouseNamePage } from '@/components/settings-home';
 import { ThemePage } from '@/components/settings-theme';
 import { Divider, Row, Section, settingsStyles as s, SwitchRow } from '@/components/settings-ui';
 import { ThemedText } from '@/components/themed-text';
@@ -36,7 +36,7 @@ type Props = {
   startPage?: 'house'; // open straight on a page (Profile's house name pencil)
 };
 
-type Page = 'main' | 'name' | 'email' | 'password' | 'phone' | 'theme' | 'house';
+type Page = 'main' | 'name' | 'email' | 'password' | 'phone' | 'theme' | 'house' | 'deleteHouse';
 
 // rows that line up after the 29px icon get a longer divider inset
 const ICON_INSET = Spacing.three + 32 + Spacing.three;
@@ -159,6 +159,7 @@ function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit
         {page === 'phone' && <PhonePage onBack={back} onDone={doneWith} />}
         {page === 'theme' && <ThemePage onBack={back} />}
         {page === 'house' && <HouseNamePage onBack={back} onDone={doneWith} />}
+        {page === 'deleteHouse' && <DeleteHousePage onBack={back} onDeleted={onClose} />}
       </Animated.View>
     );
   }
@@ -215,6 +216,12 @@ function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit
           />
           <Divider inset={ICON_INSET} />
           <Row icon="door.left.hand.open" label="Leave house" danger onPress={confirmLeave} />
+          {household?.role === 'owner' && (
+            <>
+              <Divider inset={ICON_INSET} />
+              <Row icon="trash.fill" label="Delete house" danger onPress={() => setPage('deleteHouse')} />
+            </>
+          )}
         </Section>
 
         <Section title="Look & feel">
