@@ -19,13 +19,13 @@ import { useEffect, useState } from 'react';
 import { Pressable, ScrollView, Share, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { ActionSheet, type SheetSpec, Toast } from '@/components/action-sheet';
-import { Avatar } from '@/components/avatar';
-import { RoommatesSheet } from '@/components/roommates-sheet';
-import { SettingsScreen } from '@/components/settings-screen';
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
-import { VibeSheet } from '@/components/vibe-sheet';
+import { ActionSheet, type SheetSpec, Toast } from '@/components/ui/action-sheet';
+import { Avatar } from '@/components/ui/avatar';
+import { RoommatesSheet } from '@/components/house/roommates-sheet';
+import { SettingsScreen } from '@/components/settings/settings-screen';
+import { ThemedText } from '@/components/ui/themed-text';
+import { ThemedView } from '@/components/ui/themed-view';
+import { VibeSheet } from '@/components/house/vibe-sheet';
 import { Fonts, Spacing } from '@/constants/theme';
 import { useChores } from '@/hooks/use-chores';
 import { useHousehold } from '@/hooks/use-household';
@@ -372,7 +372,7 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     overflow: 'hidden',
   },
-  vibeTint: { ...StyleSheet.absoluteFillObject, opacity: 0.14 },
+  vibeTint: { ...StyleSheet.absoluteFill, opacity: 0.14 },
   vibeSmall: { fontSize: 10, lineHeight: 14, fontWeight: 800, letterSpacing: 0.8 },
   vibeText: { fontWeight: 700, fontFamily: Fonts.rounded },
   note: { fontStyle: 'italic', textAlign: 'center', paddingHorizontal: Spacing.four },

@@ -13,10 +13,10 @@ import * as SplashScreen from 'expo-splash-screen';
 import { useColorScheme } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
-import { AnimatedSplashOverlay } from '@/components/animated-icon';
-import AppTabs from '@/components/app-tabs';
-import { HouseholdSetupScreen } from '@/components/household-setup-screen';
-import { SignInScreen } from '@/components/sign-in-screen';
+import { AnimatedSplashOverlay } from '@/components/ui/animated-icon';
+import AppTabs from '@/components/ui/app-tabs';
+import { HouseholdSetupScreen } from '@/components/onboarding/household-setup-screen';
+import { SignInScreen } from '@/components/onboarding/sign-in-screen';
 import { HouseholdContext, useHouseholdLoader } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
 
