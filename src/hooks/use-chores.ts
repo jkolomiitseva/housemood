@@ -3,7 +3,8 @@
   Loads the household's chores from Supabase and sorts them (to-do first,
   urgent first, soonest due first). Also gives the screen functions to add,
   edit, complete/un-complete and delete a chore, plus the list of roommates for
-  the "who does it?" picker. It also listens for live changes, so when a
+  the "who does it?" picker. A repeating chore puts its next one on the list
+  by itself when it's done (the database does that, see partZ4.sql). It also listens for live changes, so when a
   roommate adds or completes a chore it shows up on your phone right away.
   Finished chores drop off the list after 7 days, and only the person who
   finished a chore can undo it. The database rules make sure you only ever
@@ -13,6 +14,7 @@ import { useCallback, useEffect, useId, useState } from 'react';
 import { Alert } from 'react-native';
 
 import { useHousehold } from '@/hooks/use-household';
+import { daysFromToday } from '@/lib/dates';
 import { useSession } from '@/hooks/use-session';
 import { supabase } from '@/lib/supabase';
 
@@ -30,6 +32,7 @@ export type Chore = {
   done_by: string | null;
   created_by?: string; // who added it (for the chore's history)
   created_at?: string;
+  repeat_days: number | null; // 1, 2, 7 or 14 = comes back by itself after it's done
 };
 
 export type NewChore = {
@@ -39,6 +42,7 @@ export type NewChore = {
   urgency: Urgency;
   due_date: string | null;
   points: number;
+  repeat_days?: number | null;
 };
 
 export type Roommate = { user_id: string; display_name: string };
@@ -77,7 +81,7 @@ export function useChores() {
       supabase
         .from('chores')
         .select(
-          'id, title, description, assigned_to, urgency, due_date, points, done_at, done_by, created_by, created_at',
+          'id, title, description, assigned_to, urgency, due_date, points, done_at, done_by, created_by, created_at, repeat_days',
         )
         .eq('household_id', householdId)
         // not done, or done in the last 7 days (older ones just stop showing)
@@ -129,13 +133,20 @@ export function useChores() {
     }
     const nowDone = !chore.done_at;
     const changes = nowDone
-      ? { done_at: new Date().toISOString(), done_by: session?.user.id ?? null }
-      : { done_at: null, done_by: null };
+      ? {
+          done_at: new Date().toISOString(),
+          done_by: session?.user.id ?? null,
+          // today on this phone's calendar, so a daily chore done at 11 PM is due tomorrow
+          done_on: daysFromToday(0),
+        }
+      : { done_at: null, done_by: null, done_on: null };
     // update the screen right away so it feels instant, then save
     setChores((list) =>
       sortChores(list.map((c) => (c.id === chore.id ? { ...c, ...changes } : c))),
     );
     const { error } = await supabase.from('chores').update(changes).eq('id', chore.id);
+    // repeating chore: the database just put the next one on the list
+    if (!error && chore.repeat_days) reload();
     if (error) {
       reload(); // didn't save, so put the screen back how it really is
       // undoing it while the same chore is already back on the list: that open

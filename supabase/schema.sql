@@ -1508,3 +1508,73 @@ where c.id = d.id and d.n > 1;
 create unique index chores_no_doubles
   on public.chores (household_id, lower(trim(title)))
   where done_at is null;
+
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART Z4: repeating chores
+-- ============================================================
+-- A chore can repeat every 1, 2, 7 or 14 days. When someone marks it
+-- done, the next one goes on the list by itself, due N days later.
+-- Undoing the "done" takes that next one away again.
+
+-- 1. new columns
+alter table public.chores
+  add column repeat_days int check (repeat_days in (1, 2, 7, 14)),  -- empty = doesn't repeat
+  add column done_on date,                                          -- the day it was done, on the phone's calendar
+  add column repeat_of uuid references public.chores (id) on delete set null;  -- the chore this copy came from
+
+-- 2. marked done -> put the next one on the list
+create or replace function public.chores_make_next()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  done_day date := coalesce(new.done_on, (new.done_at at time zone 'utc')::date);
+begin
+  if new.repeat_days is null or old.done_at is not null or new.done_at is null then
+    return new;
+  end if;
+
+  insert into public.chores
+    (household_id, title, description, assigned_to, urgency, due_date, points,
+     repeat_days, repeat_of, created_by)
+  values (
+    new.household_id, new.title, new.description,
+    -- keep the same person, unless they've left the house
+    case when exists (
+      select 1 from public.household_members m
+      where m.household_id = new.household_id and m.user_id = new.assigned_to
+    ) then new.assigned_to end,
+    new.urgency,
+    -- done early: count from the day it was due; done late: count from today
+    greatest(coalesce(new.due_date, done_day), done_day) + new.repeat_days,
+    new.points, new.repeat_days, new.id, new.created_by
+  )
+  on conflict do nothing;  -- already back on the list (someone added it by hand)
+  return new;
+end;
+$$;
+
+create trigger chores_make_next
+  after update of done_at on public.chores
+  for each row execute function public.chores_make_next();
+
+-- 3. undo "done" -> remove the next one it made (if nobody touched it yet)
+create or replace function public.chores_undo_next()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+  if old.done_at is not null and new.done_at is null then
+    delete from public.chores where repeat_of = old.id and done_at is null;
+    new.done_on := null;
+  end if;
+  return new;
+end;
+$$;
+
+create trigger chores_undo_next
+  before update of done_at on public.chores
+  for each row execute function public.chores_undo_next();
