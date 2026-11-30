@@ -5,16 +5,19 @@
   - Add things in the box at the top, or tap one of the house's usuals
     (the things you buy most) to put it back on the list in one tap.
   - Tap the circle when you've bought something: it moves down to
-    "Recently bought" (you · today). Only the buyer can untick it.
-  - The same thing can't be on the list twice, so no 5 milks.
-  - Long-press to remove something.
+    "Recently bought" (you · today).
+  - Tap something in "Recently bought": "Need it again" (anyone) puts it
+    back on the list and keeps the history; "Undo, I didn't buy it" is only
+    for the buyer, for a wrong tap.
+  - Each thing shows up once: no 5 milks on the list, and no 3 milks in
+    "Recently bought" (the database makes sure, see partX.sql).
+  - Long-press to remove something. No plain iPhone pop-ups, our own sheet.
   - The keyboard stays open for adding several things in a row; scroll the
     list or hit return on an empty box to close it.
 */
 import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
 import {
-  Alert,
   FlatList,
   Keyboard,
   Pressable,
@@ -24,9 +27,11 @@ import {
   View,
 } from 'react-native';
 
+import { ActionSheet, type SheetSpec, Toast } from '@/components/action-sheet';
 import { Chip } from '@/components/chip';
 import { ThemedText } from '@/components/themed-text';
 import { Spacing } from '@/constants/theme';
+import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
 import { type ShoppingItem, useShopping } from '@/hooks/use-shopping';
 import { useTheme } from '@/hooks/use-theme';
@@ -42,9 +47,13 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
   const theme = useTheme();
   const { session } = useSession();
   const myId = session?.user.id;
+  const { household } = useHousehold();
   const { items, purchases, loading, reload, addItem, toggleBought, removeItem } = useShopping();
   const [text, setText] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const [sheet, setSheet] = useState<SheetSpec | null>(null);
+  const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
+  const say = (text: string) => setToast({ text, key: Date.now() });
 
   // 1. split the list: what we need now vs. what was just bought
   const needed = items.filter((i) => !i.bought_at);
@@ -73,7 +82,7 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
     const problem = await addItem(name);
     if (problem) {
       setText(name); // give it back so they don't have to retype
-      Alert.alert('Heads up', problem);
+      say(problem);
     }
   }
 
@@ -86,15 +95,41 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
 
   // 5. long-press -> "Remove milk?"
   function confirmRemove(item: ShoppingItem) {
-    Alert.alert(`Remove "${item.name}"?`, undefined, [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Remove', style: 'destructive', onPress: () => removeItem(item.id) },
-    ]);
+    setSheet({
+      title: `Remove "${item.name}"?`,
+      options: [
+        { label: 'Remove', icon: 'trash', destructive: true, run: () => removeItem(item.id) },
+      ],
+    });
+  }
+
+  // 5b. tap something in "Recently bought"
+  function openBought(item: ShoppingItem) {
+    const mine = item.bought_by === myId;
+    setSheet({
+      title: item.name,
+      message: `Bought by ${item.bought_by ? who(item.bought_by) : 'a roommate'} · ${timeAgo(item.bought_at!)}`,
+      options: [
+        { label: 'Need it again', icon: 'arrow.uturn.up', run: () => add(item.name) },
+        ...(mine
+          ? [
+              {
+                label: "Undo, I didn't buy it",
+                icon: 'arrow.uturn.backward' as const,
+                destructive: true,
+                run: () => toggleBought(item),
+              },
+            ]
+          : []),
+      ],
+    });
   }
 
   // 6. a needed item: circle, name, "Your turn · Meow bought it 8d ago"
+  //    (if the house switched "Take turns buying" off, only "Meow bought it 8d ago")
   function renderNeeded({ item }: { item: ShoppingItem }) {
     const info = whoseTurn(item.name, purchases, memberIds);
+    const turns = household?.take_turns !== false;
     return (
       <Pressable
         onPress={() => toggleBought(item)}
@@ -105,12 +140,16 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
           <ThemedText>{item.name}</ThemedText>
           {info && (
             <ThemedText type="small" themeColor="textSecondary">
-              <ThemedText
-                type="smallBold"
-                style={{ color: info.turn === myId ? theme.accent : theme.textSecondary }}>
-                {info.turn === myId ? 'Your turn' : `${nameOf(info.turn)}'s turn`}
-              </ThemedText>
-              {' · '}
+              {turns && (
+                <>
+                  <ThemedText
+                    type="smallBold"
+                    style={{ color: info.turn === myId ? theme.accent : theme.textSecondary }}>
+                    {info.turn === myId ? 'Your turn' : `${nameOf(info.turn)}'s turn`}
+                  </ThemedText>
+                  {' · '}
+                </>
+              )}
               {info.lastBuyer === myId ? 'You' : nameOf(info.lastBuyer)} bought it{' '}
               {timeAgo(info.lastAt)}
             </ThemedText>
@@ -130,7 +169,7 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
         {recentlyBought.map((item) => (
           <Pressable
             key={item.id}
-            onPress={() => toggleBought(item)}
+            onPress={() => openBought(item)}
             onLongPress={() => confirmRemove(item)}
             style={styles.recentRow}>
             <SymbolView name="checkmark.circle.fill" size={22} tintColor={theme.success} />
@@ -203,6 +242,8 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
         }
         ListFooterComponent={recentSection}
       />
+      <ActionSheet spec={sheet} onClose={() => setSheet(null)} />
+      <Toast toast={toast} />
     </View>
   );
 }
@@ -220,7 +261,8 @@ const styles = StyleSheet.create({
   input: { flex: 1, fontSize: 16, paddingVertical: 14 },
   usualsScroll: { flexGrow: 0, marginBottom: Spacing.two },
   usuals: { gap: Spacing.two },
-  list: { gap: Spacing.two, paddingTop: Spacing.one, paddingBottom: Spacing.six },
+  // extra room at the bottom so the floating tab bar never covers the last row
+  list: { gap: Spacing.two, paddingTop: Spacing.one, paddingBottom: 140 },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

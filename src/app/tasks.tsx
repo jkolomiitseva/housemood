@@ -286,7 +286,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  list: { gap: Spacing.two, paddingBottom: Spacing.six },
+  // extra room at the bottom so the floating tab bar never covers the last row
+  list: { gap: Spacing.two, paddingBottom: 140 },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

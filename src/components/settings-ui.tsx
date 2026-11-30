@@ -7,12 +7,13 @@
   - TopBar: page title in the middle, a text button on each side.
   - Section: a rounded card of rows, with a title above and a note below.
   - Row: orange icon circle, label, value, arrow. "soon" adds an orange pill.
+  - SwitchRow: a row with an on/off switch.
   - Field / PasswordField: text boxes that sit inside a Section.
   - StrengthMeter: the coloured bar + checklist for new passwords.
 */
 import { type SFSymbol, SymbolView } from 'expo-symbols';
 import { type ReactNode, useState } from 'react';
-import { Pressable, StyleSheet, TextInput, type TextInputProps, View } from 'react-native';
+import { Pressable, StyleSheet, Switch, TextInput, type TextInputProps, View } from 'react-native';
 
 import { ThemedText } from '@/components/themed-text';
 import { Fonts, Spacing } from '@/constants/theme';
@@ -131,6 +132,31 @@ export function Row({
         <SymbolView name="chevron.right" size={13} tintColor={theme.textSecondary} />
       )}
     </Pressable>
+  );
+}
+
+// a row with an on/off switch on the right
+export function SwitchRow({
+  icon,
+  label,
+  value,
+  onChange,
+}: {
+  icon: SFSymbol;
+  label: string;
+  value: boolean;
+  onChange: (on: boolean) => void;
+}) {
+  const theme = useTheme();
+  return (
+    <View style={styles.row}>
+      <View style={styles.icon}>
+        <View style={[styles.tint, { backgroundColor: theme.accent }]} />
+        <SymbolView name={icon} size={15} tintColor={theme.accent} />
+      </View>
+      <ThemedText style={styles.flex}>{label}</ThemedText>
+      <Switch value={value} onValueChange={onChange} trackColor={{ true: theme.accent }} />
+    </View>
   );
 }
 

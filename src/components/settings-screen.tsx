@@ -16,8 +16,9 @@ import Animated, { SlideInLeft, SlideInRight } from 'react-native-reanimated';
 
 import { ActionSheet, type SheetSpec, Toast } from '@/components/action-sheet';
 import { EmailPage, NamePage, PasswordPage, PhonePage } from '@/components/settings-account';
+import { HouseNamePage } from '@/components/settings-home';
 import { ThemePage } from '@/components/settings-theme';
-import { Divider, Row, Section, settingsStyles as s } from '@/components/settings-ui';
+import { Divider, Row, Section, settingsStyles as s, SwitchRow } from '@/components/settings-ui';
 import { ThemedText } from '@/components/themed-text';
 import { Fonts, Spacing, Themes } from '@/constants/theme';
 import { useHousehold } from '@/hooks/use-household';
@@ -32,9 +33,10 @@ type Props = {
   email: string | undefined;
   myId: string | undefined;
   onNameChanged: (name: string) => void;
+  startPage?: 'house'; // open straight on a page (Profile's house name pencil)
 };
 
-type Page = 'main' | 'name' | 'email' | 'password' | 'phone' | 'theme';
+type Page = 'main' | 'name' | 'email' | 'password' | 'phone' | 'theme' | 'house';
 
 // rows that line up after the 29px icon get a longer divider inset
 const ICON_INSET = Spacing.three + 32 + Spacing.three;
@@ -47,18 +49,19 @@ export function SettingsScreen({ open, onClose, ...rest }: Props) {
   );
 }
 
-function Settings({ onClose, name, email, myId, onNameChanged }: Omit<Props, 'open'>) {
+function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit<Props, 'open'>) {
   const theme = useTheme();
   const { household, refresh } = useHousehold();
   const look = useAppearance();
   // 1. which page is showing, and did we just come back from a sub-page?
-  const [page, setPage] = useState<Page>('main');
+  const [page, setPage] = useState<Page>(startPage ?? 'main');
   const [cameBack, setCameBack] = useState(false);
   const [sheet, setSheet] = useState<SheetSpec | null>(null);
   const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
 
   const say = (text: string) => setToast({ text, key: Date.now() });
   const back = () => {
+    if (startPage) return onClose(); // came from Profile: go right back there
     setCameBack(true);
     setPage('main');
   };
@@ -105,6 +108,35 @@ function Settings({ onClose, name, email, myId, onNameChanged }: Omit<Props, 'op
     });
   }
 
+  // 3b. take turns buying: flip it for the whole house
+  async function setTurns(on: boolean) {
+    const { error } = await supabase.rpc('set_take_turns', { turn_on: on });
+    if (error) return say("Couldn't change that. Try again?");
+    refresh();
+    say(on ? 'Taking turns is on' : 'Taking turns is off');
+  }
+
+  // 3c. reset the invite code (owner and admins only), asks first
+  const canManage = household?.role === 'owner' || household?.role === 'admin';
+  function confirmReset() {
+    if (!canManage) return say('Only the owner or an admin can reset the code');
+    setSheet({
+      title: 'Reset the invite code?',
+      message: 'The old code stops working right away. Anyone still waiting to join will need a new invite.',
+      options: [
+        {
+          label: 'Reset code',
+          icon: 'arrow.triangle.2.circlepath',
+          destructive: true,
+          run: async () => {
+            const { error } = await supabase.rpc('reset_invite_code');
+            say(error ? "Couldn't reset it. Try again?" : 'New code ready. Invite from Profile');
+          },
+        },
+      ],
+    });
+  }
+
   // 4. sub-pages slide in from the right
   if (page !== 'main') {
     return (
@@ -126,6 +158,7 @@ function Settings({ onClose, name, email, myId, onNameChanged }: Omit<Props, 'op
         {page === 'password' && <PasswordPage email={email} onBack={back} onDone={doneWith} />}
         {page === 'phone' && <PhonePage onBack={back} onDone={doneWith} />}
         {page === 'theme' && <ThemePage onBack={back} />}
+        {page === 'house' && <HouseNamePage onBack={back} onDone={doneWith} />}
       </Animated.View>
     );
   }
@@ -160,14 +193,26 @@ function Settings({ onClose, name, email, myId, onNameChanged }: Omit<Props, 'op
           <Row icon="key.fill" label="Password" onPress={() => setPage('password')} />
         </Section>
 
-        <Section title="Your home">
-          <Row icon="house.fill" label="House name" soon onPress={soon('Renaming the house')} />
+        <Section
+          title="Your home"
+          footer="Anyone can invite from Profile. Resetting makes the old code stop working, in case it ended up somewhere it shouldn't, so only the owner or an admin can do it.">
+          <Row icon="house.fill" label="House name" value={household?.name} onPress={() => setPage('house')} />
           <Divider inset={ICON_INSET} />
-          <Row icon="cart.fill" label="Take turns buying" soon onPress={soon('This switch')} />
+          <SwitchRow
+            icon="cart.fill"
+            label="Take turns buying"
+            value={household?.take_turns ?? true}
+            onChange={setTurns}
+          />
           <Divider inset={ICON_INSET} />
           <Row icon="trophy.fill" label="Weekly recap" soon onPress={soon('The weekly recap')} />
           <Divider inset={ICON_INSET} />
-          <Row icon="arrow.triangle.2.circlepath" label="Reset invite code" soon onPress={soon('Resetting the code')} />
+          <Row
+            icon="arrow.triangle.2.circlepath"
+            label="Reset invite code"
+            value={canManage ? undefined : 'Owner or admin'}
+            onPress={confirmReset}
+          />
           <Divider inset={ICON_INSET} />
           <Row icon="door.left.hand.open" label="Leave house" danger onPress={confirmLeave} />
         </Section>

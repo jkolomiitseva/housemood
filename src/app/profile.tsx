@@ -6,7 +6,8 @@
   3. Your stats: points, chores done and things bought. Tap "This week" /
      "Since joining" to switch (the database counts it, see partV.sql).
      Leave the house and come back = a fresh start.
-  4. Your home card: "Lives at <house>", everyone's avatars, and
+  4. Your home card: "Lives at <house>" (tap to rename), everyone's
+     avatars (tap to see the roommates list), and
      "Invite roommates" (anyone can invite). The code is never shown on
      screen; the button gets a fresh one and opens Share.
   5. "On Housemood since" at the bottom.
@@ -19,6 +20,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Toast } from '@/components/action-sheet';
 import { Avatar } from '@/components/avatar';
+import { RoommatesSheet } from '@/components/roommates-sheet';
 import { SettingsScreen } from '@/components/settings-screen';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
@@ -48,12 +50,13 @@ export default function ProfileScreen() {
   const { household } = useHousehold();
   const { chores, roommates } = useChores();
   const { purchases } = useShopping();
-  const { myVibe, setMyVibe } = useVibes();
+  const { vibes, myVibe, setMyVibe } = useVibes();
   const myId = session?.user.id;
 
   const [name, setName] = useState('');
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState<false | 'main' | 'house'>(false);
   const [vibeOpen, setVibeOpen] = useState(false);
+  const [peopleOpen, setPeopleOpen] = useState(false);
   const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
   const say = (text: string) => setToast({ text, key: Date.now() });
 
@@ -102,7 +105,7 @@ export default function ProfileScreen() {
         {/* 1. gear */}
         <View style={styles.topRow}>
           <Pressable
-            onPress={() => setSettingsOpen(true)}
+            onPress={() => setSettingsOpen('main')}
             hitSlop={12}
             accessibilityLabel="Settings"
             style={[styles.gear, { backgroundColor: theme.backgroundElement }]}>
@@ -183,12 +186,23 @@ export default function ProfileScreen() {
                 style={styles.watermark}
               />
               <ThemedText style={styles.homeSmall}>LIVES AT</ThemedText>
-              <ThemedText style={styles.homeName} numberOfLines={1}>
-                {household.name}
-              </ThemedText>
+              {/* tap the name (or the pencil) to rename the house */}
+              <Pressable
+                onPress={() => setSettingsOpen('house')}
+                hitSlop={6}
+                accessibilityLabel="Rename the house"
+                style={styles.homeNameRow}>
+                <ThemedText style={styles.homeName} numberOfLines={1}>
+                  {household.name}
+                </ThemedText>
+                <SymbolView name="pencil" size={15} tintColor="rgba(255,255,255,0.85)" />
+              </Pressable>
 
               {/* everyone's faces, overlapping a little */}
-              <View style={styles.faces}>
+              <Pressable
+                onPress={() => setPeopleOpen(true)}
+                accessibilityLabel="See your roommates"
+                style={({ pressed }) => [styles.faces, pressed && styles.pressed]}>
                 {roommates.slice(0, 5).map((r, i) => (
                   <View key={r.user_id} style={[styles.face, { marginLeft: i === 0 ? 0 : -10 }]}>
                     <Avatar name={r.display_name} size={30} />
@@ -199,7 +213,8 @@ export default function ProfileScreen() {
                     ? 'Just you so far'
                     : `You + ${others.length} roommate${others.length === 1 ? '' : 's'}`}
                 </ThemedText>
-              </View>
+                <SymbolView name="chevron.right" size={12} tintColor="rgba(255,255,255,0.85)" />
+              </Pressable>
 
               <Pressable
                 onPress={shareInvite}
@@ -222,7 +237,8 @@ export default function ProfileScreen() {
       </SafeAreaView>
 
       <SettingsScreen
-        open={settingsOpen}
+        open={settingsOpen !== false}
+        startPage={settingsOpen === 'house' ? 'house' : undefined}
         onClose={() => setSettingsOpen(false)}
         name={name}
         email={session?.user.email}
@@ -236,6 +252,17 @@ export default function ProfileScreen() {
         onClose={() => setVibeOpen(false)}
         onSave={setMyVibe}
       />
+      {household && (
+        <RoommatesSheet
+          open={peopleOpen}
+          onClose={() => setPeopleOpen(false)}
+          houseName={household.name}
+          houseId={household.id}
+          roommates={roommates}
+          vibes={vibes}
+          myId={myId}
+        />
+      )}
       <Toast toast={toast} />
     </ThemedView>
   );
@@ -314,7 +341,9 @@ const styles = StyleSheet.create({
   },
   watermark: { position: 'absolute', right: -24, top: -16, width: 150, height: 150 },
   homeSmall: { color: 'rgba(255,255,255,0.8)', fontSize: 12, fontWeight: 700, letterSpacing: 1 },
+  homeNameRow: { flexDirection: 'row', alignItems: 'center', gap: 8, alignSelf: 'flex-start', maxWidth: '100%' },
   homeName: {
+    flexShrink: 1,
     color: '#fff',
     fontSize: 28,
     lineHeight: 34,
@@ -323,7 +352,7 @@ const styles = StyleSheet.create({
   },
   faces: { flexDirection: 'row', alignItems: 'center', marginTop: Spacing.two },
   face: { borderRadius: 17, borderWidth: 2, borderColor: 'rgba(255,255,255,0.9)' },
-  facesText: { color: '#fff', marginLeft: Spacing.two, fontWeight: 600 },
+  facesText: { color: '#fff', marginLeft: Spacing.two, marginRight: 4, fontWeight: 600 },
   invite: {
     flexDirection: 'row',
     alignItems: 'center',

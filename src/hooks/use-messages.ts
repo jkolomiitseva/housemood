@@ -34,6 +34,7 @@ export type Message = {
   media_kind: 'video' | 'voice' | 'video_note' | null;
   duration_ms: number | null;
   waveform: number[] | null; // voice messages: 48 bars, 0-100
+  event: 'renamed' | null; // a line from the app itself, like "Meow renamed the house"
 };
 
 // something to send that isn't just text
@@ -60,7 +61,7 @@ export type Pin = {
 };
 
 const COLUMNS =
-  'id, user_id, body, created_at, reply_to, edited_at, image_path, image_width, image_height, media_path, media_kind, duration_ms, waveform';
+  'id, user_id, body, created_at, reply_to, edited_at, image_path, image_width, image_height, media_path, media_kind, duration_ms, waveform, event';
 
 export function useMessages() {
   const { household } = useHousehold();

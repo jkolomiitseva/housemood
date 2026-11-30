@@ -1240,3 +1240,145 @@ begin
   end if;
 end;
 $$;
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART W: "Your home" settings, part 1
+-- ============================================================
+-- 1. Chat "event" lines, like "Meow renamed the house to The Den".
+--    Only the database writes them, so nobody can fake one.
+-- 2. Rename the house: ANY roommate can, and the chat gets an event line.
+-- 3. "Take turns buying" switch for the whole house (on by default).
+-- 4. Roles: owner, admin, member. Owner and admins can reset the invite
+--    code (and, in part 2, remove people).
+-- 5. Reset the invite code: the old code stops working right away.
+
+-- 1. event lines in the chat
+alter table public.messages
+  add column event text check (event in ('renamed'));
+
+-- normal sends can't be events (only the functions below make them)
+alter policy "Roommates can send messages" on public.messages
+  with check (public.is_household_member(household_id) and user_id = auth.uid() and event is null);
+
+-- 2. rename
+create function public.rename_household(new_name text)
+returns void
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  hid uuid;
+  clean text := trim(new_name);
+begin
+  select household_id into hid from public.household_members where user_id = auth.uid() limit 1;
+  if hid is null then
+    raise exception 'You are not in a house';
+  end if;
+  if char_length(clean) not between 1 and 40 then
+    raise exception 'House names are 1 to 40 characters';
+  end if;
+
+  update public.households set name = clean where id = hid;
+  -- the chat line: body = the new name, event = what happened
+  insert into public.messages (household_id, user_id, body, event)
+  values (hid, auth.uid(), clean, 'renamed');
+end;
+$$;
+
+-- 3. take turns buying (any roommate can flip it)
+alter table public.households
+  add column take_turns boolean not null default true;
+
+create function public.set_take_turns(turn_on boolean)
+returns void
+language sql
+security definer set search_path = ''
+as $$
+  update public.households set take_turns = turn_on
+  where id = (select household_id from public.household_members where user_id = auth.uid() limit 1);
+$$;
+
+-- 4. roles: add "admin"
+alter table public.household_members drop constraint household_members_role_check;
+alter table public.household_members
+  add constraint household_members_role_check check (role in ('owner', 'admin', 'member'));
+
+-- helper: is the signed-in person the owner or an admin of this house?
+create function public.is_house_admin(hid uuid)
+returns boolean
+language sql
+security definer set search_path = ''
+stable
+as $$
+  select exists (
+    select 1 from public.household_members
+    where household_id = hid and user_id = auth.uid() and role in ('owner', 'admin')
+  );
+$$;
+
+-- 5. reset the invite code (owner and admins only)
+create function public.reset_invite_code()
+returns text
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  hid uuid;
+  code text;
+begin
+  select household_id into hid from public.household_members where user_id = auth.uid() limit 1;
+  if hid is null or not public.is_house_admin(hid) then
+    raise exception 'Only the owner or an admin can reset the code';
+  end if;
+
+  loop
+    begin
+      update public.households
+      set invite_code = public.new_invite_code(),
+          invite_expires_at = now() + interval '7 days'
+      where id = hid
+      returning invite_code into code;
+      return code;
+    exception when unique_violation then
+      -- that code exists already, pick another
+    end;
+  end loop;
+end;
+$$;
+
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART X: one row per thing on the shopping list
+-- ============================================================
+-- Bug: buy milk, add milk again, buy it again = two "milk" rows in
+-- "Recently bought". Now each thing shows up ONCE:
+-- adding something that's in "Recently bought" moves it back to the list
+-- (the old bought row goes away, but the purchase history that "whose turn"
+-- uses is kept, because it lives in the purchases table).
+
+-- 1. tidy up: keep only the newest bought row of each thing
+delete from public.shopping_items a
+using public.shopping_items b
+where a.bought_at is not null and b.bought_at is not null
+  and a.household_id = b.household_id
+  and lower(trim(a.name)) = lower(trim(b.name))
+  and (a.bought_at, a.id) < (b.bought_at, b.id);
+
+-- 2. adding a thing clears its old "bought" row first
+create function public.replace_bought_item()
+returns trigger
+language plpgsql
+security definer set search_path = ''
+as $$
+begin
+  delete from public.shopping_items
+  where household_id = new.household_id
+    and lower(trim(name)) = lower(trim(new.name))
+    and bought_at is not null;
+  return new;
+end;
+$$;
+
+create trigger before_shopping_item_added
+  before insert on public.shopping_items
+  for each row execute function public.replace_bought_item();

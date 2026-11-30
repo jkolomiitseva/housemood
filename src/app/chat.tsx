@@ -123,7 +123,7 @@ function dayLabel(iso: string) {
 export default function ChatScreen() {
   const theme = useTheme();
   const { session } = useSession();
-  const { household } = useHousehold();
+  const { household, refresh: refreshHouse } = useHousehold();
   const { roommates } = useChores(); // for names
   const {
     messages,
@@ -188,6 +188,12 @@ export default function ChatScreen() {
     if (isFocused && newestId) markRead();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isFocused, newestId]);
+
+  // 0+. someone renamed the house: load the new name everywhere (header, Profile)
+  useEffect(() => {
+    if (messages[0]?.event === 'renamed') refreshHouse();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [newestId]);
 
   // 0-. leaving the chat tab puts the keyboard away and stops anything playing
   useEffect(() => {
@@ -740,6 +746,19 @@ export default function ChatScreen() {
   //    and index + 1 is the OLDER one. Messages from the same person are
   //    grouped: name only on the first of a group, time only on the last.
   function renderMessage({ item, index }: { item: Message; index: number }) {
+    // a line from the app itself ("Meow renamed the house to The Den"), centered, no bubble
+    if (item.event === 'renamed') {
+      return (
+        <View style={styles.eventWrap}>
+          <View style={[styles.eventPill, { backgroundColor: theme.backgroundElement }]}>
+            <ThemedText type="small" themeColor="textSecondary" style={styles.eventText}>
+              {item.user_id === myId ? 'You' : nameOf(item.user_id)} renamed the house to{' '}
+              <ThemedText type="smallBold">{item.body}</ThemedText>
+            </ThemedText>
+          </View>
+        </View>
+      );
+    }
     const mine = item.user_id === myId;
     const older = messages[index + 1];
     const newer = messages[index - 1];
@@ -1201,6 +1220,9 @@ const styles = StyleSheet.create({
   sendingWrap: { alignItems: 'flex-end', gap: Spacing.two, marginTop: Spacing.two },
   list: { paddingHorizontal: Spacing.four, paddingVertical: Spacing.three },
   day: { textAlign: 'center', fontWeight: 600, marginTop: Spacing.four, marginBottom: Spacing.one },
+  eventWrap: { alignItems: 'center', marginVertical: Spacing.two, paddingHorizontal: Spacing.four },
+  eventPill: { borderRadius: 14, paddingHorizontal: 12, paddingVertical: 6 },
+  eventText: { textAlign: 'center' },
   messageWrap: { maxWidth: '80%', marginTop: 2 },
   mineWrap: { alignSelf: 'flex-end', alignItems: 'flex-end' },
   theirsWrap: { alignSelf: 'flex-start', alignItems: 'flex-start' },
