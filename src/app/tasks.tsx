@@ -1,28 +1,40 @@
 /*
   Tasks tab: the household's chores and shopping list.
   A "Chores | Shopping" switch at the top picks which one you see.
-  Chores: to-do first (urgent and soonest due on top), then the done ones.
-  Tap the circle to mark a chore done (tap again to undo), tap the chore
-  itself to see/edit it, long-press to delete, pull down to refresh, and
-  tap + to add a new one. Shopping lives in its own component.
+  Chores: to-do first (urgent and soonest due on top), then "Done this week",
+  newest first. Only the latest 3 show until you tap "Show all", so a busy
+  week never turns into a long scroll. Tap the header to fold it away.
+  Tap a chore anywhere to mark it done (tap again to undo; only the person
+  who finished it can), the pencil to edit it, long-press for Edit/Delete,
+  pull down to refresh, and + to add a new one. Shopping is its own component.
   Roommates' changes show up live on both.
 */
 import { SymbolView } from 'expo-symbols';
 import { useLocalSearchParams } from 'expo-router';
 import { useEffect, useState } from 'react';
-import { Alert, FlatList, Pressable, StyleSheet, View } from 'react-native';
+import { FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { ActionSheet, type SheetSpec, Toast } from '@/components/action-sheet';
 import { ChoreSheet } from '@/components/chore-sheet';
 import { SegmentedControl } from '@/components/segmented-control';
 import { ShoppingList } from '@/components/shopping-list';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { Spacing } from '@/constants/theme';
+import { Fonts, Spacing } from '@/constants/theme';
 import { type Chore, useChores } from '@/hooks/use-chores';
+import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
 import { friendlyDue, isOverdue } from '@/lib/dates';
 import { suggestAssignee } from '@/lib/fairness';
+
+// the list is the to-do chores, then one "Done this week" header, then (if open) the done ones
+type ListItem =
+  | { kind: 'chore'; chore: Chore }
+  | { kind: 'doneHeader'; count: number }
+  | { kind: 'showAll'; hidden: number };
+
+const DONE_PREVIEW = 3; // how many done chores show before "Show all"
 
 export default function TasksScreen() {
   const theme = useTheme();
@@ -33,6 +45,12 @@ export default function TasksScreen() {
   const editing = sheet !== null && sheet !== 'new' ? sheet : null;
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<'chores' | 'shopping'>('chores');
+  const [showDone, setShowDone] = useState(true);
+  const [allDone, setAllDone] = useState(false);
+  const { session } = useSession();
+  const myId = session?.user.id;
+  const [menu, setMenu] = useState<SheetSpec | null>(null);
+  const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
 
   // 0. the Today tab can send us here opened on a side (?view=shopping)
   const { view, at } = useLocalSearchParams<{ view?: string; at?: string }>();
@@ -54,35 +72,97 @@ export default function TasksScreen() {
     setRefreshing(false);
   }
 
-  // 3. long-press -> "Delete this chore?"
-  function confirmDelete(chore: Chore) {
-    Alert.alert(`Delete "${chore.title}"?`, 'This removes it for everyone.', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: () => deleteChore(chore.id) },
-    ]);
+  // 3. long-press -> our own sheet: Edit or Delete
+  function openMenu(chore: Chore) {
+    setMenu({
+      title: chore.title,
+      options: [
+        { label: 'Edit', icon: 'pencil', run: () => setSheet(chore) },
+        {
+          label: 'Delete for everyone',
+          icon: 'trash',
+          destructive: true,
+          run: () => deleteChore(chore.id),
+        },
+      ],
+    });
   }
 
-  // 4. one chore row
-  function renderChore({ item }: { item: Chore }) {
+  // 4. tap a chore = done (a little pill says it worked; points stay hidden)
+  function tapChore(chore: Chore) {
+    if (chore.done_at && chore.done_by !== myId) {
+      return setToast({ text: `Only ${nameOf(chore.done_by)} can undo this`, key: Date.now() });
+    }
+    if (!chore.done_at) {
+      setToast({ text: `✓ ${chore.title} done. Nice!`, key: Date.now() });
+    }
+    toggleDone(chore); // undo only works for whoever finished it (the database checks too)
+  }
+
+  // 5. to-do first, then the folded "Done this week" part
+  const todo = chores.filter((c) => !c.done_at);
+  // newest finished first
+  const done = chores
+    .filter((c) => c.done_at)
+    .sort((a, b) => (a.done_at! < b.done_at! ? 1 : -1));
+  const doneShown = allDone ? done : done.slice(0, DONE_PREVIEW);
+  const items: ListItem[] = [
+    ...todo.map((c) => ({ kind: 'chore' as const, chore: c })),
+    ...(done.length > 0 ? [{ kind: 'doneHeader' as const, count: done.length }] : []),
+    ...(showDone ? doneShown.map((c) => ({ kind: 'chore' as const, chore: c })) : []),
+    ...(showDone && done.length > doneShown.length
+      ? [{ kind: 'showAll' as const, hidden: done.length - doneShown.length }]
+      : []),
+  ];
+
+  function renderItem({ item }: { item: ListItem }) {
+    if (item.kind === 'showAll') {
+      return (
+        <Pressable onPress={() => setAllDone(true)} style={styles.showAll} hitSlop={6}>
+          <ThemedText type="smallBold" style={[styles.rounded, { color: theme.accent }]}>
+            Show all ({item.hidden} more)
+          </ThemedText>
+        </Pressable>
+      );
+    }
+    if (item.kind === 'doneHeader') {
+      return (
+        <Pressable onPress={() => setShowDone(!showDone)} style={styles.doneHeader} hitSlop={6}>
+          <ThemedText type="smallBold" themeColor="textSecondary" style={styles.rounded}>
+            Done this week · {item.count}
+          </ThemedText>
+          <SymbolView
+            name={showDone ? 'chevron.up' : 'chevron.down'}
+            size={12}
+            tintColor={theme.textSecondary}
+          />
+        </Pressable>
+      );
+    }
+    return renderChore(item.chore);
+  }
+
+  // 6. one chore row
+  function renderChore(item: Chore) {
     const done = !!item.done_at;
     const due = item.due_date ? friendlyDue(item.due_date) : null;
-    const details = [nameOf(item.assigned_to), due].filter(Boolean).join(' · ');
+    const details = done
+      ? `Done by ${nameOf(item.done_by)}`
+      : [nameOf(item.assigned_to), due].filter(Boolean).join(' · ');
 
     return (
       <Pressable
-        onPress={() => setSheet(item)}
-        onLongPress={() => confirmDelete(item)}
-        style={[
+        onPress={() => tapChore(item)}
+        onLongPress={() => openMenu(item)}
+        style={({ pressed }) => [
           styles.row,
-          { backgroundColor: theme.backgroundElement, opacity: done ? 0.55 : 1 },
+          { backgroundColor: theme.backgroundElement, opacity: done ? 0.6 : pressed ? 0.75 : 1 },
         ]}>
-        <Pressable onPress={() => toggleDone(item)} hitSlop={10}>
-          <SymbolView
-            name={done ? 'checkmark.circle.fill' : 'circle'}
-            size={28}
-            tintColor={done ? theme.success : theme.textSecondary}
-          />
-        </Pressable>
+        <SymbolView
+          name={done ? 'checkmark.circle.fill' : 'circle'}
+          size={28}
+          tintColor={done ? theme.success : theme.textSecondary}
+        />
 
         <View style={styles.rowText}>
           <ThemedText style={done ? styles.doneTitle : undefined}>{item.title}</ThemedText>
@@ -105,11 +185,22 @@ export default function TasksScreen() {
             </ThemedText>
           </View>
         )}
+
+        {/* pencil: edit without marking it done */}
+        {!done && (
+          <Pressable
+            onPress={() => setSheet(item)}
+            hitSlop={10}
+            accessibilityLabel={`Edit ${item.title}`}
+            style={[styles.edit, { backgroundColor: theme.backgroundSelected }]}>
+            <SymbolView name="pencil" size={14} tintColor={theme.textSecondary} />
+          </Pressable>
+        )}
       </Pressable>
     );
   }
 
-  // 5. the screen
+  // 7. the screen
   return (
     <ThemedView style={styles.container}>
       <SafeAreaView style={styles.safeArea} edges={['top']}>
@@ -138,9 +229,9 @@ export default function TasksScreen() {
           <ShoppingList nameOf={nameOf} memberIds={roommates.map((r) => r.user_id)} />
         ) : (
           <FlatList
-            data={chores}
-            keyExtractor={(c) => c.id}
-            renderItem={renderChore}
+            data={items}
+            keyExtractor={(i) => (i.kind === 'chore' ? i.chore.id : i.kind)}
+            renderItem={renderItem}
             contentContainerStyle={styles.list}
             refreshing={refreshing}
             onRefresh={handleRefresh}
@@ -157,6 +248,9 @@ export default function TasksScreen() {
           />
         )}
       </SafeAreaView>
+
+      <ActionSheet spec={menu} onClose={() => setMenu(null)} />
+      <Toast toast={toast} />
 
       <ChoreSheet
         key={editing?.id ?? 'new'}
@@ -201,6 +295,17 @@ const styles = StyleSheet.create({
     borderRadius: Spacing.three,
   },
   rowText: { flex: 1 },
+  edit: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
+  doneHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: Spacing.two,
+    paddingHorizontal: Spacing.one,
+    marginTop: Spacing.two,
+  },
+  rounded: { fontFamily: Fonts.rounded },
+  showAll: { alignItems: 'center', paddingVertical: Spacing.two },
   doneTitle: { textDecorationLine: 'line-through' },
   badge: { paddingHorizontal: Spacing.two, paddingVertical: 2, borderRadius: 999 },
   badgeText: { color: '#fff', fontSize: 12, lineHeight: 16 },

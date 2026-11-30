@@ -1,141 +1,339 @@
 /*
-  PROFILE SCREEN (fourth tab), Instagram-style.
-  Shows your avatar (your initials for now), your name and email,
-  your household with an "Invite roommates" button, a "Leave household"
-  link (asks "are you sure?" first), and Sign out.
-  The invite code is NOT shown on screen (so nobody can read it over your
-  shoulder). Tapping the button gets a fresh, working code and opens Share.
-  Later: real profile photo + a gear that opens Settings.
-  - useSession() tells us who is signed in.
-  - useHousehold() tells us which household you're in (shared from the layout).
-  - We read your name from the "profiles" table in Supabase.
+  PROFILE SCREEN (fourth tab): you and your home, at a glance.
+  1. Top: the gear (opens Settings).
+  2. You: big avatar with a camera badge (photos come soon), your name,
+     email, and your vibe this week. Tap the vibe to change it.
+  3. Your stats: points, chores done and things bought. Tap "This week" /
+     "Since joining" to switch (the database counts it, see partV.sql).
+     Leave the house and come back = a fresh start.
+  4. Your home card: "Lives at <house>", everyone's avatars, and
+     "Invite roommates" (anyone can invite). The code is never shown on
+     screen; the button gets a fresh one and opens Share.
+  5. "On Housemood since" at the bottom.
+  Leaving the house now lives in Settings > Your home.
 */
+import { SymbolView } from 'expo-symbols';
 import { useEffect, useState } from 'react';
-import { Alert, Pressable, Share, StyleSheet, View } from 'react-native';
+import { Pressable, ScrollView, Share, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { Toast } from '@/components/action-sheet';
+import { Avatar } from '@/components/avatar';
+import { SettingsScreen } from '@/components/settings-screen';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { Spacing } from '@/constants/theme';
+import { VibeSheet } from '@/components/vibe-sheet';
+import { Fonts, Spacing } from '@/constants/theme';
+import { useChores } from '@/hooks/use-chores';
 import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
+import { useShopping } from '@/hooks/use-shopping';
 import { useTheme } from '@/hooks/use-theme';
+import { useVibes } from '@/hooks/use-vibes';
+import { vibeColor } from '@/lib/vibes';
 import { supabase } from '@/lib/supabase';
+
+type Stats = {
+  week_points: number;
+  week_chores: number;
+  week_bought: number;
+  all_points: number;
+  all_chores: number;
+  all_bought: number;
+};
 
 export default function ProfileScreen() {
   const theme = useTheme();
   const { session } = useSession();
-  const { household, refresh } = useHousehold();
-  const [name, setName] = useState('');
+  const { household } = useHousehold();
+  const { chores, roommates } = useChores();
+  const { purchases } = useShopping();
+  const { myVibe, setMyVibe } = useVibes();
+  const myId = session?.user.id;
 
+  const [name, setName] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [vibeOpen, setVibeOpen] = useState(false);
+  const [toast, setToast] = useState<{ text: string; key: number } | null>(null);
+  const say = (text: string) => setToast({ text, key: Date.now() });
+
+  // 1. my name, from my row in "profiles"
   useEffect(() => {
-    if (!session) return;
-    // SQL equivalent: select display_name from profiles where id = <my id>
+    if (!myId) return;
     supabase
       .from('profiles')
       .select('display_name')
-      .eq('id', session.user.id)
+      .eq('id', myId)
       .single()
       .then(({ data }) => setName(data?.display_name ?? ''));
-  }, [session]);
+  }, [myId]);
 
-  // "Julia Kolomiitseva" -> "JK": first letter of each word, max 2.
-  const initials =
-    name
-      .split(' ')
-      .filter((word) => word !== '')
-      .map((word) => word[0].toUpperCase())
-      .slice(0, 2)
-      .join('') || '?';
+  // 2. my stats from the database, counted again whenever chores or shopping change
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [range, setRange] = useState<'week' | 'all'>('week');
+  useEffect(() => {
+    supabase.rpc('my_house_stats').then(({ data }) => setStats(data));
+  }, [chores, purchases]);
+  const pick = (week: keyof Stats, all: keyof Stats) => stats?.[range === 'week' ? week : all] ?? 0;
+  const points = pick('week_points', 'all_points');
+  const choresDone = pick('week_chores', 'all_chores');
+  const bought = pick('week_bought', 'all_bought');
 
-  // Ask the database for a working invite code (it makes a fresh one if the
-  // old one expired), then open the phone's share sheet (Messages, WhatsApp...).
+  // 3. invite: ask the database for a working code, then open Share
   async function shareInvite() {
     if (!household) return;
-    const { data: code, error } = await supabase.rpc('share_invite_code', {
-      hid: household.id,
-    });
-    if (error) return Alert.alert('Oops', error.message);
+    const { data: code, error } = await supabase.rpc('share_invite_code', { hid: household.id });
+    if (error) return say("Couldn't get an invite code. Try again?");
     Share.share({
       message: `Join our home "${household.name}" on Housemood! Use invite code ${code} (works for 7 days).`,
     });
   }
 
-  // Ask "are you sure?" first, because leaving is a big step.
-  function confirmLeave() {
-    if (!household) return;
-    Alert.alert(
-      `Leave ${household.name}?`,
-      "You'll need a new invite code to come back.",
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Leave',
-          style: 'destructive',
-          onPress: async () => {
-            const { error } = await supabase.rpc('leave_household');
-            if (error) return Alert.alert('Oops', error.message);
-            refresh(); // the layout sees "no household" and shows the setup screen
-          },
-        },
-      ],
-    );
-  }
+  // "November 2026"
+  const memberSince = session?.user.created_at
+    ? new Date(session.user.created_at).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+    : '';
+  const others = roommates.filter((r) => r.user_id !== myId);
+  const vibeTint = myVibe ? vibeColor(myVibe, theme.accent) : theme.accent;
 
   return (
     <ThemedView style={styles.container}>
-      <SafeAreaView style={styles.safeArea}>
-        <View style={styles.header}>
-          <View style={[styles.avatar, { backgroundColor: theme.accent }]}>
-            <ThemedText style={styles.avatarText}>{initials}</ThemedText>
-          </View>
-          <ThemedText type="subtitle">{name || 'Your profile'}</ThemedText>
-          <ThemedText themeColor="textSecondary">{session?.user.email}</ThemedText>
+      <SafeAreaView style={styles.flex} edges={['top']}>
+        {/* 1. gear */}
+        <View style={styles.topRow}>
+          <Pressable
+            onPress={() => setSettingsOpen(true)}
+            hitSlop={12}
+            accessibilityLabel="Settings"
+            style={[styles.gear, { backgroundColor: theme.backgroundElement }]}>
+            <SymbolView name="gearshape.fill" size={18} tintColor={theme.text} />
+          </Pressable>
         </View>
 
-        {household && (
-          <View style={[styles.card, { backgroundColor: theme.backgroundElement }]}>
-            <ThemedText themeColor="textSecondary" type="small">
-              YOUR HOUSEHOLD
-            </ThemedText>
-            <ThemedText type="smallBold">{household.name}</ThemedText>
-            <Pressable
-              style={[styles.button, { backgroundColor: theme.accent }]}
-              onPress={shareInvite}>
-              <ThemedText style={styles.buttonText}>Invite roommates</ThemedText>
+        <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
+          {/* 2. you */}
+          <View style={styles.me}>
+            <Pressable onPress={() => say('Profile photos are coming soon')}>
+              <View style={[styles.avatarRing, { borderColor: theme.accent }]}>
+                <Avatar name={name} size={104} />
+              </View>
+              <View
+                style={[
+                  styles.cameraBadge,
+                  { backgroundColor: theme.accent, borderColor: theme.background },
+                ]}>
+                <SymbolView name="camera.fill" size={14} tintColor="#fff" />
+              </View>
             </Pressable>
-            <Pressable onPress={confirmLeave} style={styles.leave}>
-              <ThemedText type="small" style={{ color: theme.danger }}>
-                Leave household
-              </ThemedText>
-            </Pressable>
-          </View>
-        )}
+            <ThemedText style={styles.name}>{name || 'Your profile'}</ThemedText>
+            <ThemedText themeColor="textSecondary">{session?.user.email}</ThemedText>
 
-        <Pressable
-          style={[styles.button, { backgroundColor: theme.backgroundElement }]}
-          onPress={() => supabase.auth.signOut()}>
-          <ThemedText style={{ color: theme.danger, fontWeight: 700 }}>Sign out</ThemedText>
-        </Pressable>
+            {/* vibe chip in the vibe's own color: tap to set or change it */}
+            <Pressable
+              onPress={() => setVibeOpen(true)}
+              style={({ pressed }) => [styles.vibe, { borderColor: vibeTint }, pressed && styles.pressed]}>
+              <View style={[styles.vibeTint, { backgroundColor: vibeTint }]} />
+              <ThemedText type="small" style={[styles.vibeSmall, { color: vibeTint }]}>
+                THIS WEEK
+              </ThemedText>
+              <ThemedText style={[styles.vibeText, { color: vibeTint }]}>
+                {myVibe ? `${myVibe.emoji}  ${myVibe.label}` : '✨  Set your vibe'}
+              </ThemedText>
+              <SymbolView name="chevron.right" size={11} tintColor={vibeTint} />
+            </Pressable>
+            {myVibe?.note ? (
+              <ThemedText type="small" themeColor="textSecondary" style={styles.note}>
+                “{myVibe.note}”
+              </ThemedText>
+            ) : null}
+          </View>
+
+          {/* 3. my stats, with a small This week / Since joining switch */}
+          <View style={[styles.statsCard, { backgroundColor: theme.backgroundElement }]}>
+            <View style={[styles.switch, { backgroundColor: theme.backgroundSelected }]}>
+              {(['week', 'all'] as const).map((r) => (
+                <Pressable
+                  key={r}
+                  onPress={() => setRange(r)}
+                  style={[styles.switchPart, range === r && { backgroundColor: theme.background }]}>
+                  <ThemedText
+                    type="small"
+                    style={[styles.switchText, { color: range === r ? theme.text : theme.textSecondary }]}>
+                    {r === 'week' ? 'This week' : `Since joining`}
+                  </ThemedText>
+                </Pressable>
+              ))}
+            </View>
+            <View style={styles.stats}>
+              <Stat value={points} label="points" />
+              <View style={[styles.statLine, { backgroundColor: theme.backgroundSelected }]} />
+              <Stat value={choresDone} label={choresDone === 1 ? 'chore done' : 'chores done'} />
+              <View style={[styles.statLine, { backgroundColor: theme.backgroundSelected }]} />
+              <Stat value={bought} label={bought === 1 ? 'thing bought' : 'things bought'} />
+            </View>
+          </View>
+
+          {/* 4. your home */}
+          {household && (
+            <View style={[styles.home, { backgroundColor: theme.accent }]}>
+              <SymbolView
+                name="house.fill"
+                size={150}
+                tintColor="rgba(255,255,255,0.12)"
+                style={styles.watermark}
+              />
+              <ThemedText style={styles.homeSmall}>LIVES AT</ThemedText>
+              <ThemedText style={styles.homeName} numberOfLines={1}>
+                {household.name}
+              </ThemedText>
+
+              {/* everyone's faces, overlapping a little */}
+              <View style={styles.faces}>
+                {roommates.slice(0, 5).map((r, i) => (
+                  <View key={r.user_id} style={[styles.face, { marginLeft: i === 0 ? 0 : -10 }]}>
+                    <Avatar name={r.display_name} size={30} />
+                  </View>
+                ))}
+                <ThemedText style={styles.facesText}>
+                  {others.length === 0
+                    ? 'Just you so far'
+                    : `You + ${others.length} roommate${others.length === 1 ? '' : 's'}`}
+                </ThemedText>
+              </View>
+
+              <Pressable
+                onPress={shareInvite}
+                style={({ pressed }) => [styles.invite, pressed && styles.pressed]}>
+                <SymbolView name="person.badge.plus" size={17} tintColor={theme.accent} />
+                <ThemedText style={[styles.inviteText, { color: theme.accent }]}>
+                  Invite roommates
+                </ThemedText>
+              </Pressable>
+            </View>
+          )}
+
+          {/* 5. member since */}
+          {memberSince !== '' && (
+            <ThemedText type="small" themeColor="textSecondary" style={styles.footer}>
+              On Housemood since {memberSince}
+            </ThemedText>
+          )}
+        </ScrollView>
       </SafeAreaView>
+
+      <SettingsScreen
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        name={name}
+        email={session?.user.email}
+        myId={myId}
+        onNameChanged={setName}
+      />
+      <VibeSheet
+        key={myVibe?.updated_at ?? 'none'}
+        visible={vibeOpen}
+        current={myVibe}
+        onClose={() => setVibeOpen(false)}
+        onSave={setMyVibe}
+      />
+      <Toast toast={toast} />
     </ThemedView>
+  );
+}
+
+// one number in the "this week" card
+function Stat({ value, label }: { value: number; label: string }) {
+  return (
+    <View style={styles.stat}>
+      <ThemedText style={styles.statValue}>{value}</ThemedText>
+      <ThemedText type="small" themeColor="textSecondary" style={styles.statLabel}>
+        {label}
+      </ThemedText>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  safeArea: { flex: 1, paddingHorizontal: Spacing.four, gap: Spacing.four },
-  header: { alignItems: 'center', gap: Spacing.two, marginTop: Spacing.five },
-  avatar: {
-    width: 96,
-    height: 96,
-    borderRadius: 48,
+  flex: { flex: 1 },
+  topRow: { alignItems: 'flex-end', paddingHorizontal: Spacing.four, paddingTop: Spacing.two },
+  gear: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  scroll: { paddingHorizontal: Spacing.four, paddingBottom: Spacing.six, gap: Spacing.three },
+  me: { alignItems: 'center', gap: 6 },
+  avatarRing: { padding: 4, borderRadius: 60, borderWidth: 2.5 },
+  cameraBadge: {
+    position: 'absolute',
+    right: 2,
+    bottom: 2,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 3,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  avatarText: { color: '#fff', fontSize: 36, lineHeight: 44, fontWeight: 700 },
-  card: { borderRadius: Spacing.three, padding: Spacing.three, gap: Spacing.two },
-  button: { borderRadius: Spacing.three, paddingVertical: 14, alignItems: 'center' },
-  buttonText: { color: '#fff', fontWeight: 700 },
-  leave: { alignItems: 'center', paddingVertical: Spacing.one },
+  name: {
+    fontSize: 26,
+    lineHeight: 32,
+    fontWeight: 800,
+    fontFamily: Fonts.rounded,
+    marginTop: Spacing.two,
+    textAlign: 'center',
+  },
+  vibe: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: Spacing.two,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 22,
+    borderWidth: 1.5,
+    overflow: 'hidden',
+  },
+  vibeTint: { ...StyleSheet.absoluteFillObject, opacity: 0.14 },
+  vibeSmall: { fontSize: 10, lineHeight: 14, fontWeight: 800, letterSpacing: 0.8 },
+  vibeText: { fontWeight: 700, fontFamily: Fonts.rounded },
+  note: { fontStyle: 'italic', textAlign: 'center', paddingHorizontal: Spacing.four },
+  statsCard: { borderRadius: 22, padding: Spacing.two, paddingBottom: Spacing.three, gap: Spacing.three, marginTop: Spacing.two },
+  switch: { flexDirection: 'row', borderRadius: 12, padding: 3 },
+  switchPart: { flex: 1, alignItems: 'center', paddingVertical: 6, borderRadius: 10 },
+  switchText: { fontWeight: 700, fontFamily: Fonts.rounded },
+  stats: { flexDirection: 'row', alignItems: 'center' },
+  stat: { flex: 1, alignItems: 'center', gap: 2 },
+  statValue: { fontSize: 24, lineHeight: 30, fontWeight: 800, fontFamily: Fonts.rounded },
+  statLabel: { fontSize: 12, lineHeight: 16 },
+  statLine: { width: 1, height: 32 },
+  footer: { textAlign: 'center' },
+  home: {
+    borderRadius: 28,
+    padding: Spacing.four,
+    gap: 4,
+    overflow: 'hidden',
+    marginTop: Spacing.two,
+  },
+  watermark: { position: 'absolute', right: -24, top: -16, width: 150, height: 150 },
+  homeSmall: { color: 'rgba(255,255,255,0.8)', fontSize: 12, fontWeight: 700, letterSpacing: 1 },
+  homeName: {
+    color: '#fff',
+    fontSize: 28,
+    lineHeight: 34,
+    fontWeight: 800,
+    fontFamily: Fonts.rounded,
+  },
+  faces: { flexDirection: 'row', alignItems: 'center', marginTop: Spacing.two },
+  face: { borderRadius: 17, borderWidth: 2, borderColor: 'rgba(255,255,255,0.9)' },
+  facesText: { color: '#fff', marginLeft: Spacing.two, fontWeight: 600 },
+  invite: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: Spacing.three,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: '#fff',
+  },
+  inviteText: { fontWeight: 700, fontFamily: Fonts.rounded },
+  pressed: { opacity: 0.7 },
 });

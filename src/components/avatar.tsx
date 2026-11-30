@@ -1,6 +1,7 @@
 /*
   A round avatar with someone's initials ("Meow Meow" -> "MM"), in the
-  app's orange. Used in the reactions list and the house info page.
+  app's accent color. Used in the reactions list, house info and Profile.
+  The line height grows with the size, so big letters never get cut off.
 */
 import { StyleSheet, View } from 'react-native';
 
@@ -26,7 +27,7 @@ export function Avatar({ name, size = 40 }: { name: string; size?: number }) {
         styles.circle,
         { width: size, height: size, borderRadius: size / 2, backgroundColor: theme.accent },
       ]}>
-      <ThemedText type="smallBold" style={[styles.text, { fontSize: size * 0.38 }]}>
+      <ThemedText type="smallBold" style={[styles.text, { fontSize: size * 0.38, lineHeight: size * 0.5 }]}>
         {initials(name)}
       </ThemedText>
     </View>

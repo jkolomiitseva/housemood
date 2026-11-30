@@ -1142,3 +1142,101 @@ update storage.buckets
 set file_size_limit = 52428800,
     allowed_mime_types = array['image/jpeg', 'video/mp4', 'video/quicktime', 'audio/mp4', 'audio/m4a', 'audio/x-m4a']
 where id = 'chat-photos';
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART U: keep names sensible
+-- ============================================================
+-- Settings now lets you change your name. The app limits it to
+-- 40 + 40 letters, but someone could skip the app and talk to the
+-- database directly, so the database checks too: no name longer
+-- than 81 characters (first + space + last).
+
+alter table public.profiles
+  add constraint display_name_length check (char_length(display_name) <= 81);
+
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART V: your stats + a cleaner "leave"
+-- ============================================================
+-- 1. my_house_stats(): your points, chores done and things bought in
+--    your current house, for the last 7 days AND since you joined.
+--    The app only keeps 7 days of finished chores on screen, so the
+--    database counts the full history for us. If you leave and come
+--    back, "since you joined" starts fresh.
+-- 2. leave_household() again, now tidier: your unfinished chores go back
+--    to "anyone", and your vibe is removed from the house you left.
+--    Chores you finished and things you bought stay in the house's history.
+
+-- 1. stats
+create function public.my_house_stats()
+returns json
+language plpgsql
+security definer set search_path = ''
+stable
+as $$
+declare
+  me public.household_members;
+  week_ago timestamptz := now() - interval '7 days';
+begin
+  select * into me from public.household_members where user_id = auth.uid() limit 1;
+  if me.household_id is null then
+    return null; -- not in a house
+  end if;
+
+  return json_build_object(
+    'week_points', (select coalesce(sum(points), 0) from public.chores
+                    where household_id = me.household_id and done_by = auth.uid() and done_at > week_ago),
+    'week_chores', (select count(*) from public.chores
+                    where household_id = me.household_id and done_by = auth.uid() and done_at > week_ago),
+    'week_bought', (select count(*) from public.purchases
+                    where household_id = me.household_id and bought_by = auth.uid() and bought_at > week_ago),
+    'all_points',  (select coalesce(sum(points), 0) from public.chores
+                    where household_id = me.household_id and done_by = auth.uid() and done_at >= me.joined_at),
+    'all_chores',  (select count(*) from public.chores
+                    where household_id = me.household_id and done_by = auth.uid() and done_at >= me.joined_at),
+    'all_bought',  (select count(*) from public.purchases
+                    where household_id = me.household_id and bought_by = auth.uid() and bought_at >= me.joined_at),
+    'joined_at', me.joined_at
+  );
+end;
+$$;
+
+-- 2. leave, tidier
+create or replace function public.leave_household()
+returns void
+language plpgsql
+security definer set search_path = ''
+as $$
+declare
+  me public.household_members;
+  next_owner uuid;
+begin
+  select * into me from public.household_members where user_id = auth.uid() limit 1;
+  if me.household_id is null then
+    return; -- not in a household, nothing to do
+  end if;
+
+  -- your unfinished chores go back to "anyone", and your vibe goes away
+  update public.chores set assigned_to = null
+  where household_id = me.household_id and assigned_to = auth.uid() and done_at is null;
+  delete from public.vibes where household_id = me.household_id and user_id = auth.uid();
+
+  delete from public.household_members
+  where household_id = me.household_id and user_id = auth.uid();
+
+  -- Who's left? The person who joined earliest becomes the next owner.
+  select user_id into next_owner
+  from public.household_members
+  where household_id = me.household_id
+  order by joined_at
+  limit 1;
+
+  if next_owner is null then
+    -- Nobody left: delete the empty household.
+    delete from public.households where id = me.household_id;
+  elsif me.role = 'owner' then
+    update public.household_members set role = 'owner'
+    where household_id = me.household_id and user_id = next_owner;
+  end if;
+end;
+$$;

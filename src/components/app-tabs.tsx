@@ -1,16 +1,14 @@
 /*
   The 4 tabs at the bottom: Today, Tasks, Chat, Profile (the real iPhone
-  tab bar). Chat gets a red badge with how many new messages are waiting.
+  tab bar), in your theme colors. Chat gets a red badge with how many new messages are waiting.
 */
 import { NativeTabs } from 'expo-router/native-tabs';
-import { useColorScheme } from 'react-native';
 
-import { Colors } from '@/constants/theme';
+import { useTheme } from '@/hooks/use-theme';
 import { useUnread } from '@/hooks/use-unread';
 
 export default function AppTabs() {
-  const scheme = useColorScheme();
-  const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
+  const colors = useTheme(); // your theme + accent, light or dark
   const unread = useUnread(); // red badge on Chat
 
   return (

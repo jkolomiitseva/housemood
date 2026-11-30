@@ -11,13 +11,13 @@
 */
 import { useCallback, useEffect, useId, useState } from 'react';
 import { Alert } from 'react-native';
- 
+
 import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
 import { supabase } from '@/lib/supabase';
- 
+
 export type Urgency = 'low' | 'normal' | 'urgent';
- 
+
 export type Chore = {
   id: string;
   title: string;
@@ -28,8 +28,10 @@ export type Chore = {
   points: number;
   done_at: string | null;
   done_by: string | null;
+  created_by?: string; // who added it (for the chore's history)
+  created_at?: string;
 };
- 
+
 export type NewChore = {
   title: string;
   description: string;
@@ -38,14 +40,14 @@ export type NewChore = {
   due_date: string | null;
   points: number;
 };
- 
+
 export type Roommate = { user_id: string; display_name: string };
- 
+
 const DAY = 24 * 60 * 60 * 1000; // one day in milliseconds
- 
+
 // urgent -> normal -> low
 const urgencyOrder: Record<Urgency, number> = { urgent: 0, normal: 1, low: 2 };
- 
+
 function sortChores(list: Chore[]) {
   return [...list].sort((a, b) => {
     // 1. not-done before done
@@ -56,7 +58,7 @@ function sortChores(list: Chore[]) {
     return (a.due_date ?? '9999') < (b.due_date ?? '9999') ? -1 : 1;
   });
 }
- 
+
 export function useChores() {
   const { household } = useHousehold();
   const { session } = useSession();
@@ -67,14 +69,16 @@ export function useChores() {
   // a unique id for this copy of the hook (Today and Tasks each have one),
   // so their live-update channels don't clash
   const instance = useId();
- 
+
   // 1. load chores + roommates
   const reload = useCallback(async () => {
     if (!householdId) return;
     const [choresRes, roommatesRes] = await Promise.all([
       supabase
         .from('chores')
-        .select('id, title, description, assigned_to, urgency, due_date, points, done_at, done_by')
+        .select(
+          'id, title, description, assigned_to, urgency, due_date, points, done_at, done_by, created_by, created_at',
+        )
         .eq('household_id', householdId)
         // not done, or done in the last 7 days (older ones just stop showing)
         .or(`done_at.is.null,done_at.gt.${new Date(Date.now() - 7 * DAY).toISOString()}`),
@@ -84,11 +88,11 @@ export function useChores() {
     setRoommates(roommatesRes.data ?? []);
     setLoading(false);
   }, [householdId]);
- 
+
   useEffect(() => {
     reload();
   }, [reload]);
- 
+
   // 1b. live updates: when anyone adds, completes or deletes a chore,
   //     Supabase pings us and we reload, so roommates' changes appear instantly
   useEffect(() => {
@@ -102,21 +106,21 @@ export function useChores() {
       supabase.removeChannel(channel);
     };
   }, [householdId, reload, instance]);
- 
+
   // 2. add a chore
   async function addChore(chore: NewChore) {
     const { error } = await supabase.from('chores').insert({ ...chore, household_id: householdId });
     if (!error) await reload();
     return error;
   }
- 
+
   // 2b. edit a chore (from the chore sheet)
   async function updateChore(id: string, changes: NewChore) {
     const { error } = await supabase.from('chores').update(changes).eq('id', id);
     if (!error) await reload();
     return error;
   }
- 
+
   // 3. tap the circle: done <-> not done
   async function toggleDone(chore: Chore) {
     // only the person who finished it can undo it (the database checks this too)
@@ -134,13 +138,12 @@ export function useChores() {
     const { error } = await supabase.from('chores').update(changes).eq('id', chore.id);
     if (error) reload(); // didn't save, so put the screen back how it really is
   }
- 
+
   // 4. delete
   async function deleteChore(id: string) {
     setChores((list) => list.filter((c) => c.id !== id));
     await supabase.from('chores').delete().eq('id', id);
   }
- 
+
   return { chores, roommates, loading, reload, addChore, updateChore, toggleDone, deleteChore };
 }
- 
