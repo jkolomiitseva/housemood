@@ -16,7 +16,7 @@ import { Avatar } from '@/components/ui/avatar';
 import { BottomSheet } from '@/components/ui/bottom-sheet';
 import { ThemedText } from '@/components/ui/themed-text';
 import { Fonts, Spacing } from '@/constants/theme';
-import type { Roommate } from '@/hooks/use-chores';
+import { awayText, isAway, type Roommate } from '@/hooks/use-chores';
 import type { Role } from '@/hooks/use-household';
 import { useTheme } from '@/hooks/use-theme';
 import type { Vibe } from '@/hooks/use-vibes';
@@ -153,6 +153,8 @@ function List({
             month: 'short',
             day: 'numeric',
           });
+          const person = roommates.find((r) => r.user_id === m.user_id);
+          const away = isAway(person);
           return (
             <Pressable
               key={m.user_id}
@@ -179,7 +181,7 @@ function List({
                   )}
                 </View>
                 <ThemedText type="small" themeColor="textSecondary">
-                  Joined {joined}
+                  {away ? `✈️ ${awayText(person!.away_until!, true)} · ` : ''}Joined {joined}
                 </ThemedText>
               </View>
               {/* their vibe, in its color */}

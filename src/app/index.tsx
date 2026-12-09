@@ -2,15 +2,17 @@
   TODAY TAB: the home screen, a quick look at the house right now.
   From top to bottom:
   - a greeting with today's date and your household's name
+  - if you're away: a small "You're away until Sat" card with I'm back
   - House vibes: everyone's vibe for the week (and a nudge to set yours)
   - "To do today": the 3 most important chores due today or overdue (with a
     "See all" link if there are more). Tap the circle to finish it right
-    here; it stays ticked until tomorrow so you can undo
+    here (someone else's asks first); it stays ticked until tomorrow so you can undo
   - the shopping list at a glance (tap it to jump to the full list)
   - "Up next for you": your own upcoming chores
   - "Recently done": who finished what, so good work gets noticed
   Pull down to refresh. Everything also updates live.
 */
+import * as Haptics from 'expo-haptics';
 import { router } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
@@ -18,16 +20,18 @@ import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-n
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { HouseVibes } from '@/components/house/house-vibes';
+import { ActionSheet, type SheetSpec } from '@/components/ui/action-sheet';
 import { ThemedText } from '@/components/ui/themed-text';
 import { ThemedView } from '@/components/ui/themed-view';
 import { VibeSheet } from '@/components/house/vibe-sheet';
 import { Spacing } from '@/constants/theme';
-import { type Chore, useChores } from '@/hooks/use-chores';
+import { awayText, type Chore, useChores } from '@/hooks/use-chores';
 import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
 import { useShopping } from '@/hooks/use-shopping';
 import { useTheme } from '@/hooks/use-theme';
 import { useVibes } from '@/hooks/use-vibes';
+import { supabase } from '@/lib/supabase';
 import { daysFromToday, friendlyDue, isOverdue, timeAgo, toDateString } from '@/lib/dates';
 
 // "Good morning" before noon, "Good afternoon" until 5 PM, then "Good evening"
@@ -41,12 +45,13 @@ function greeting() {
 export default function TodayScreen() {
   const theme = useTheme();
   const { session } = useSession();
-  const { household } = useHousehold();
+  const { household, refresh: refreshHouse } = useHousehold();
   const { chores, roommates, reload, toggleDone } = useChores();
   const shopping = useShopping();
   const { vibes, myVibe, reload: reloadVibes, setMyVibe } = useVibes();
   const [vibeSheetOpen, setVibeSheetOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [menu, setMenu] = useState<SheetSpec | null>(null);
   const myId = session?.user.id;
   const today = daysFromToday(0);
 
@@ -82,6 +87,37 @@ export default function TodayScreen() {
     .slice(0, 3);
   const toBuy = shopping.items.filter((i) => !i.bought_at);
 
+  // 2b. tap a circle. Someone else's chore asks first (it counts as done by you)
+  function tapCircle(chore: Chore) {
+    if (chore.done_at || !chore.assigned_to || chore.assigned_to === myId) {
+      if (!chore.done_at) Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      return toggleDone(chore);
+    }
+    Haptics.selectionAsync();
+    setMenu({
+      title: `This is ${nameOf(chore.assigned_to)}'s chore`,
+      message: `Mark ${chore.title} done anyway? It'll count as done by you.`,
+      options: [
+        {
+          label: 'Yes, I did it',
+          icon: 'checkmark.circle',
+          run: () => {
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            toggleDone(chore);
+          },
+        },
+      ],
+    });
+  }
+
+  // 2c. away? one tap to come back home
+  const away = !!household?.away_until && household.away_until >= today;
+  async function imBack() {
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    await supabase.rpc('set_away', { until: null, release: false });
+    await Promise.all([refreshHouse(), reload()]);
+  }
+
   // 3. pull down to refresh everything
   async function handleRefresh() {
     setRefreshing(true);
@@ -107,7 +143,7 @@ export default function TodayScreen() {
         key={chore.id}
         onPress={() => openTasks('chores')}
         style={[styles.row, { opacity: done ? 0.55 : 1 }]}>
-        <Pressable onPress={() => toggleDone(chore)} hitSlop={10}>
+        <Pressable onPress={() => tapCircle(chore)} hitSlop={10}>
           <SymbolView
             name={done ? 'checkmark.circle.fill' : 'circle'}
             size={26}
@@ -160,6 +196,31 @@ export default function TodayScreen() {
             </ThemedText>
             {household && <ThemedText themeColor="textSecondary">{household.name}</ThemedText>}
           </View>
+
+          {/* you're away: say so up top, with a quick way back */}
+          {away && (
+            <View style={[styles.awayCard, { backgroundColor: theme.backgroundElement }]}>
+              <ThemedText style={styles.awayEmoji}>✈️</ThemedText>
+              <View style={styles.rowText}>
+                <ThemedText type="smallBold">
+                  {awayText(household!.away_until!, true).replace('Away', "You're away")}
+                </ThemedText>
+                <ThemedText type="small" themeColor="textSecondary">
+                  Turns and suggestions skip you till then.
+                </ThemedText>
+              </View>
+              <Pressable
+                onPress={imBack}
+                style={({ pressed }) => [
+                  styles.backPill,
+                  { backgroundColor: theme.accent, opacity: pressed ? 0.7 : 1 },
+                ]}>
+                <ThemedText type="smallBold" style={{ color: '#fff' }}>
+                  I'm back
+                </ThemedText>
+              </Pressable>
+            </View>
+          )}
 
           {/* house vibes */}
           <HouseVibes
@@ -255,6 +316,7 @@ export default function TodayScreen() {
           )}
         </ScrollView>
       </SafeAreaView>
+      <ActionSheet spec={menu} onClose={() => setMenu(null)} />
 
       <VibeSheet
         key={myVibe?.updated_at ?? 'none'}
@@ -268,6 +330,15 @@ export default function TodayScreen() {
 }
 
 const styles = StyleSheet.create({
+  awayCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.three,
+    borderRadius: 22,
+    padding: Spacing.three,
+  },
+  awayEmoji: { fontSize: 26, lineHeight: 32 },
+  backPill: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999 },
   container: { flex: 1 },
   safeArea: { flex: 1 },
   content: { paddingHorizontal: Spacing.four, gap: Spacing.three, paddingBottom: Spacing.six },

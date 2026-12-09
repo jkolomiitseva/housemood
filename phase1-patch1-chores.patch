@@ -1,0 +1,1928 @@
+From 805988fbde30aa85c2a32468176c84ddf42412c7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 01:18:33 +0000
+Subject: [PATCH] Chores round 2: custom repeat, take turns, away mode, nudge,
+ custom date, house history
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Repeat every N days/weeks/months (Custom… stepper), Take turns switch
+- + Custom due date with a calendar
+- Swipe left: Nudge / Tomorrow / Delete buttons (no more accidental deletes)
+- Away mode in Settings (skipped for turns and suggestions, hands off chores)
+- House history page in Settings (search, grouped by day)
+- Shopping notes ("2x", "oat")
+- partZ5.sql added to supabase/schema.sql
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01E1vHrbEyFXL3U87QBX7N8Q
+---
+ src/app/tasks.tsx                           | 104 ++++++++---
+ src/components/settings/away.tsx            | 156 +++++++++++++++++
+ src/components/settings/history.tsx         | 180 ++++++++++++++++++++
+ src/components/settings/settings-screen.tsx |  31 +++-
+ src/components/tasks/chore-sheet.tsx        | 170 ++++++++++++++----
+ src/components/tasks/note-sheet.tsx         |  91 ++++++++++
+ src/components/tasks/shopping-list.tsx      |  37 +++-
+ src/components/tasks/swipe-row.tsx          | 119 ++++++-------
+ src/components/ui/calendar.tsx              | 122 +++++++++++++
+ src/hooks/use-chores.ts                     |  59 ++++++-
+ src/hooks/use-household.ts                  |  19 ++-
+ src/hooks/use-shopping.ts                   |  11 +-
+ src/lib/nudges.ts                           |  15 ++
+ src/lib/repeat.ts                           |  40 +++++
+ supabase/schema.sql                         | 170 ++++++++++++++++++
+ 15 files changed, 1183 insertions(+), 141 deletions(-)
+ create mode 100644 src/components/settings/away.tsx
+ create mode 100644 src/components/settings/history.tsx
+ create mode 100644 src/components/tasks/note-sheet.tsx
+ create mode 100644 src/components/ui/calendar.tsx
+ create mode 100644 src/lib/nudges.ts
+ create mode 100644 src/lib/repeat.ts
+
+diff --git a/src/app/tasks.tsx b/src/app/tasks.tsx
+index 0f7d9ab..33bd3bc 100644
+--- a/src/app/tasks.tsx
++++ b/src/app/tasks.tsx
+@@ -7,7 +7,8 @@
+   a fresh copy on the list, the done one keeps its points in history),
+   See history, or Undo (only whoever did it, for a wrong tap).
+   Repeating chores say "↻ Daily" and come back by themselves once done.
+-  Swipe a to-do chore right = done, a long swipe left = delete (like Reminders).
++  Swipe a to-do chore right = done; swipe left shows Nudge (someone else's
++  overdue chore), Tomorrow and Delete, like Mail.
+   Every delete shows "Deleted Dishes · Undo" for 4 seconds before it's really gone.
+   Tap a chore anywhere to mark it done (tap again to undo; only the person
+   who finished it can), the pencil to edit it, long-press for Edit/Delete,
+@@ -22,18 +23,20 @@ import { FlatList, Pressable, StyleSheet, View } from 'react-native';
+ import { SafeAreaView } from 'react-native-safe-area-context';
+ 
+ import { ActionSheet, type SheetSpec, Toast, type ToastSpec } from '@/components/ui/action-sheet';
+-import { ChoreSheet, repeatLabel } from '@/components/tasks/chore-sheet';
++import { ChoreSheet } from '@/components/tasks/chore-sheet';
+ import { SegmentedControl } from '@/components/ui/segmented-control';
+ import { ShoppingList } from '@/components/tasks/shopping-list';
+ import { SwipeRow } from '@/components/tasks/swipe-row';
+ import { ThemedText } from '@/components/ui/themed-text';
+ import { ThemedView } from '@/components/ui/themed-view';
+ import { Fonts, Spacing } from '@/constants/theme';
+-import { type Chore, useChores } from '@/hooks/use-chores';
++import { type Chore, isAway, useChores } from '@/hooks/use-chores';
+ import { useSession } from '@/hooks/use-session';
+ import { useTheme } from '@/hooks/use-theme';
+ import { useUndoDelete } from '@/hooks/use-undo-delete';
+-import { daysFromToday, friendlyDue, isOverdue, timeAgo, toDateString } from '@/lib/dates';
++import { daysFromToday, friendlyDue, isOverdue, timeAgo } from '@/lib/dates';
++import { nudgeLine } from '@/lib/nudges';
++import { nextDue, repeatLabel } from '@/lib/repeat';
+ import { suggestAssignee } from '@/lib/fairness';
+ 
+ // the list is the to-do chores, then one "Done this week" header, then (if open) the done ones
+@@ -50,8 +53,18 @@ const DONE_PREVIEW = 3; // how many done chores show before "Show all"
+ 
+ export default function TasksScreen() {
+   const theme = useTheme();
+-  const { chores, roommates, loading, reload, addChore, updateChore, toggleDone, deleteChore } =
+-    useChores();
++  const {
++    chores,
++    roommates,
++    loading,
++    reload,
++    addChore,
++    updateChore,
++    toggleDone,
++    moveTo,
++    nudge,
++    deleteChore,
++  } = useChores();
+   // the sheet is open when this isn't null: 'new' = adding, a Chore = editing that one
+   const [sheet, setSheet] = useState<'new' | Chore | null>(null);
+   const editing = sheet !== null && sheet !== 'new' ? sheet : null;
+@@ -94,12 +107,18 @@ export default function TasksScreen() {
+     setRefreshing(false);
+   }
+ 
+-  // 3. long-press -> our own sheet: Edit or Delete
++  // 3. long-press -> our own sheet: Edit, Tomorrow, Nudge, Delete
+   function openMenu(chore: Chore) {
+     setMenu({
+       title: chore.title,
+       options: [
+         { label: 'Edit', icon: 'pencil', run: () => setSheet(chore) },
++        ...(chore.due_date !== daysFromToday(1)
++          ? [{ label: 'Move to tomorrow', icon: 'arrow.right.circle' as const, run: () => moveToTomorrow(chore) }]
++          : []),
++        ...(canNudge(chore)
++          ? [{ label: `Nudge ${nameOf(chore.assigned_to)}`, icon: 'hand.wave' as const, run: () => sendNudge(chore) }]
++          : []),
+         {
+           label: 'Delete for everyone',
+           icon: 'trash',
+@@ -110,17 +129,42 @@ export default function TasksScreen() {
+     });
+   }
+ 
++  // 3b. not today: due tomorrow instead (a toast says so)
++  async function moveToTomorrow(chore: Chore) {
++    const error = await moveTo(chore, daysFromToday(1));
++    setToast({
++      text: error ? "Couldn't move it. Try again?" : `${chore.title} moved to tomorrow`,
++      key: Date.now(),
++    });
++  }
++
++  // 3c. nudge: someone else's chore that's overdue, once a day
++  const canNudge = (c: Chore) =>
++    !c.done_at &&
++    !!c.assigned_to &&
++    c.assigned_to !== myId &&
++    !!c.due_date &&
++    isOverdue(c.due_date) &&
++    (!c.nudged_at || Date.now() - new Date(c.nudged_at).getTime() > 24 * 60 * 60 * 1000);
++
++  async function sendNudge(chore: Chore) {
++    const name = nameOf(chore.assigned_to);
++    const error = await nudge(chore, nudgeLine(name, chore.title));
++    setToast({
++      text: error ? "Couldn't nudge right now. Try again later?" : `Nudged ${name} in the chat 👋`,
++      key: Date.now(),
++    });
++  }
++
+   // 4. tap a chore = done (a little pill says it worked; points stay hidden)
+   function tapChore(chore: Chore) {
+     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); // a happy little buzz
+-    // repeating: say when it comes back (same rule as the database, partZ4.sql)
++    // repeating: say when it comes back (same rule as the database, partZ5.sql)
+     let next = '';
+-    if (chore.repeat_days && !chore.done_at) {
+-      const today = daysFromToday(0);
+-      const from = chore.due_date && chore.due_date > today ? chore.due_date : today;
+-      const d = new Date(`${from}T12:00:00`);
+-      d.setDate(d.getDate() + chore.repeat_days);
+-      const when = friendlyDue(toDateString(d));
++    if (chore.repeat_every && !chore.done_at) {
++      const when = friendlyDue(
++        nextDue({ every: chore.repeat_every, unit: chore.repeat_unit }, chore.due_date),
++      );
+       next = when === 'Tomorrow' ? ' Back tomorrow.' : ` Back ${when}.`;
+     }
+     setToast({ text: `✓ ${chore.title} done. Nice!${next}`, key: Date.now() });
+@@ -149,7 +193,9 @@ export default function TasksScreen() {
+                     urgency: c.urgency,
+                     due_date: null,
+                     points: c.points,
+-                    repeat_days: c.repeat_days,
++                    repeat_every: c.repeat_every,
++                    repeat_unit: c.repeat_unit,
++                    take_turns: c.take_turns,
+                   });
+                   setToast({
+                     text: error ? "Couldn't add it. Try again?" : `${c.title} is back on the list`,
+@@ -265,15 +311,29 @@ export default function TasksScreen() {
+     const due = item.due_date ? friendlyDue(item.due_date) : null;
+     const details = done
+       ? `Done by ${nameOf(item.done_by)}`
+-      : [nameOf(item.assigned_to), due, item.repeat_days && `↻ ${repeatLabel(item.repeat_days)}`]
++      : [
++          nameOf(item.assigned_to) + (isAway(roommates.find((r) => r.user_id === item.assigned_to)) ? ' (away)' : ''),
++          due,
++          item.repeat_every &&
++            `↻ ${repeatLabel({ every: item.repeat_every, unit: item.repeat_unit })}` +
++              (item.take_turns ? ', turns' : ''),
++        ]
+           .filter(Boolean)
+           .join(' · ');
+ 
+-    // swipe right = done, swipe left = delete (like Reminders)
++    // swipe right = done; swipe left shows [Nudge] [Tomorrow] [Delete] (like Mail)
+     return (
+       <SwipeRow
+         onDone={() => tapChore(item)}
+-        onDelete={() => removeChore(item)}>
++        buttons={[
++          ...(canNudge(item)
++            ? [{ label: 'Nudge', icon: 'hand.wave' as const, color: theme.textSecondary, onPress: () => sendNudge(item) }]
++            : []),
++          ...(item.due_date !== daysFromToday(1)
++            ? [{ label: 'Tomorrow', icon: 'arrow.right.circle' as const, color: theme.accent, onPress: () => moveToTomorrow(item) }]
++            : []),
++          { label: 'Delete', icon: 'trash' as const, color: theme.danger, onPress: () => removeChore(item) },
++        ]}>
+       <Pressable
+         onPress={() => tapChore(item)}
+         onLongPress={() => openMenu(item)}
+@@ -348,7 +408,10 @@ export default function TasksScreen() {
+         />
+ 
+         {tab === 'shopping' ? (
+-          <ShoppingList nameOf={nameOf} memberIds={roommates.map((r) => r.user_id)} />
++          <ShoppingList
++            nameOf={nameOf}
++            memberIds={roommates.filter((r) => !isAway(r)).map((r) => r.user_id)}
++          />
+         ) : (
+           <FlatList
+             data={items}
+@@ -387,9 +450,10 @@ export default function TasksScreen() {
+           const chore = chores.find((c) => c.id === id);
+           if (chore) removeChore(chore);
+         }}
++        // nobody away gets suggested
+         suggestion={suggestAssignee(
+           chores,
+-          roommates.map((r) => r.user_id),
++          roommates.filter((r) => !isAway(r)).map((r) => r.user_id),
+         )}
+       />
+     </ThemedView>
+diff --git a/src/components/settings/away.tsx b/src/components/settings/away.tsx
+new file mode 100644
+index 0000000..45d30fe
+--- /dev/null
++++ b/src/components/settings/away.tsx
+@@ -0,0 +1,156 @@
++/*
++  SETTINGS > YOUR HOME > AWAY MODE: "I'm away until Sunday".
++  While you're away: you're skipped when chores take turns and when it's
++  someone's turn to buy, ✨ suggestions skip you, and your name says "away".
++  Starting it can also hand your chores due while you're gone to "Anyone",
++  so nothing sits waiting for you. "I'm back" ends it early; it also ends
++  by itself after the last day.
++*/
++import { SymbolView } from 'expo-symbols';
++import { useState } from 'react';
++import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
++
++import { Section, settingsStyles as s, SwitchRow, TopBar } from '@/components/settings/ui';
++import { Calendar } from '@/components/ui/calendar';
++import { Chip } from '@/components/ui/chip';
++import { ThemedText } from '@/components/ui/themed-text';
++import { Fonts, Spacing } from '@/constants/theme';
++import { useHousehold } from '@/hooks/use-household';
++import { useTheme } from '@/hooks/use-theme';
++import { daysFromToday, friendlyDue } from '@/lib/dates';
++import { supabase } from '@/lib/supabase';
++
++type PageProps = { onBack: () => void; onDone: (toast: string) => void };
++
++// "until Sunday" = the coming Sunday (or the next one if it's Sunday today)
++function nextSunday() {
++  const today = new Date().getDay(); // 0 = Sunday
++  return daysFromToday(today === 0 ? 7 : 7 - today);
++}
++
++// 1. quick picks, then "Pick a day" opens the calendar
++const QUICK = [
++  { label: 'Until tomorrow', day: () => daysFromToday(1) },
++  { label: 'Until Sunday', day: nextSunday },
++  { label: '1 week', day: () => daysFromToday(7) },
++];
++
++// the day is the LAST day away; "until Sun, Dec 13" reads better than a date range
++const until = (day: string) => {
++  const words = friendlyDue(day);
++  return words === 'Tomorrow' ? 'tomorrow' : words;
++};
++
++export function AwayPage({ onBack, onDone }: PageProps) {
++  const theme = useTheme();
++  const { household, refresh } = useHousehold();
++  const away = household?.away_until && household.away_until >= daysFromToday(0) ? household.away_until : null;
++  const [day, setDay] = useState<string | null>(null);
++  const [calendar, setCalendar] = useState(false);
++  const [release, setRelease] = useState(true);
++  const [busy, setBusy] = useState(false);
++  const [error, setError] = useState('');
++
++  // 2. start (a day) or stop (null)
++  async function save(untilDay: string | null) {
++    setBusy(true);
++    setError('');
++    const { error } = await supabase.rpc('set_away', { until: untilDay, release });
++    setBusy(false);
++    if (error) return setError("Couldn't change that. Try again?");
++    await refresh();
++    onDone(untilDay ? `Away until ${until(untilDay)} 🌴` : 'Welcome back! 🏡');
++  }
++
++  return (
++    <View style={s.page}>
++      <TopBar title="Away mode" left={{ label: 'Settings', onPress: onBack }} />
++      <ScrollView contentContainerStyle={s.scroll}>
++        {/* 3. the big friendly card: where you are right now */}
++        <View style={[styles.hero, { backgroundColor: theme.backgroundElement }]}>
++          <View style={[styles.heroIcon, { backgroundColor: away ? theme.accent : theme.backgroundSelected }]}>
++            <SymbolView name={away ? 'airplane' : 'house.fill'} size={26} tintColor={away ? '#fff' : theme.accent} />
++          </View>
++          <ThemedText style={styles.heroTitle}>
++            {away ? `You're away until ${until(away)}` : "You're home"}
++          </ThemedText>
++          <ThemedText type="small" themeColor="textSecondary" style={styles.center}>
++            {away
++              ? 'Turns and suggestions skip you until then. Your roommates see you as away.'
++              : "Going somewhere? Turn this on and the house won't wait for you."}
++          </ThemedText>
++        </View>
++
++        {away ? (
++          <Pressable
++            onPress={() => save(null)}
++            disabled={busy}
++            style={[styles.button, { backgroundColor: theme.accent, opacity: busy ? 0.5 : 1 }]}>
++            <ThemedText style={styles.buttonText}>{busy ? 'One sec…' : "I'm back"}</ThemedText>
++          </Pressable>
++        ) : (
++          <>
++            {/* 4. how long */}
++            <Section title="How long?">
++              <View style={styles.chips}>
++                {QUICK.map((q) => (
++                  <Chip
++                    key={q.label}
++                    label={q.label}
++                    selected={!calendar && day === q.day()}
++                    onPress={() => {
++                      setDay(q.day());
++                      setCalendar(false);
++                    }}
++                  />
++                ))}
++                <Chip
++                  label={calendar && day ? until(day) : 'Pick a day'}
++                  selected={calendar}
++                  onPress={() => setCalendar(true)}
++                />
++              </View>
++            </Section>
++            {calendar && (
++              <Calendar value={day} onChange={setDay} min={daysFromToday(1)} max={daysFromToday(90)} />
++            )}
++
++            {/* 5. hand my chores over */}
++            <Section footer="Chores assigned to you that are due before you're back go to Anyone.">
++              <SwitchRow
++                icon="arrow.triangle.branch"
++                label="Hand off my chores"
++                value={release}
++                onChange={setRelease}
++              />
++            </Section>
++
++            <Pressable
++              onPress={() => day && save(day)}
++              disabled={!day || busy}
++              style={[styles.button, { backgroundColor: theme.accent, opacity: day && !busy ? 1 : 0.35 }]}>
++              <ThemedText style={styles.buttonText}>
++                {busy ? 'One sec…' : day ? `Away until ${until(day)}` : 'Pick how long'}
++              </ThemedText>
++            </Pressable>
++          </>
++        )}
++        {error !== '' && (
++          <ThemedText type="small" style={[s.error, { color: theme.danger }]}>
++            {error}
++          </ThemedText>
++        )}
++      </ScrollView>
++    </View>
++  );
++}
++
++const styles = StyleSheet.create({
++  center: { textAlign: 'center' },
++  hero: { alignItems: 'center', gap: Spacing.two, padding: Spacing.four, borderRadius: 22 },
++  heroIcon: { width: 60, height: 60, borderRadius: 30, alignItems: 'center', justifyContent: 'center' },
++  heroTitle: { fontWeight: 800, fontFamily: Fonts.rounded, fontSize: 20, textAlign: 'center' },
++  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two, padding: Spacing.three },
++  button: { height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center' },
++  buttonText: { color: '#fff', fontWeight: 800, fontFamily: Fonts.rounded },
++});
+diff --git a/src/components/settings/history.tsx b/src/components/settings/history.tsx
+new file mode 100644
+index 0000000..00d856f
+--- /dev/null
++++ b/src/components/settings/history.tsx
+@@ -0,0 +1,180 @@
++/*
++  SETTINGS > YOUR HOME > HOUSE HISTORY: everything that happened to the
++  house's chores, newest first: "Meow added Vacuum", "Alex did Dishes".
++  Grouped by day (Today, Yesterday, Mon, Dec 7...), with a search box.
++  Tucked away in Settings on purpose: it's there if you need to check,
++  but nobody should be keeping score every day. Tasks still shows
++  "Done this week" the usual way.
++*/
++import { SymbolView } from 'expo-symbols';
++import { useEffect, useMemo, useState } from 'react';
++import { ActivityIndicator, SectionList, StyleSheet, TextInput, View } from 'react-native';
++
++import { settingsStyles as s, TopBar } from '@/components/settings/ui';
++import { ThemedText } from '@/components/ui/themed-text';
++import { Fonts, Spacing } from '@/constants/theme';
++import { useHousehold } from '@/hooks/use-household';
++import { useSession } from '@/hooks/use-session';
++import { useTheme } from '@/hooks/use-theme';
++import { daysFromToday, toDateString } from '@/lib/dates';
++import { supabase } from '@/lib/supabase';
++
++type Row = {
++  id: string;
++  title: string;
++  created_by: string | null;
++  created_at: string;
++  done_by: string | null;
++  done_at: string | null;
++};
++type Event = { key: string; kind: 'added' | 'done'; who: string | null; title: string; at: string };
++
++const LIMIT = 500; // the last 500 chores is plenty to look back on
++
++export function HistoryPage({ onBack }: { onBack: () => void }) {
++  const theme = useTheme();
++  const { household } = useHousehold();
++  const myId = useSession().session?.user.id;
++  const [rows, setRows] = useState<Row[] | null>(null);
++  const [names, setNames] = useState<Record<string, string>>({});
++  const [query, setQuery] = useState('');
++
++  // 1. load the chores (done or not) and everyone's names
++  useEffect(() => {
++    if (!household) return;
++    Promise.all([
++      supabase
++        .from('chores')
++        .select('id, title, created_by, created_at, done_by, done_at')
++        .eq('household_id', household.id)
++        .order('created_at', { ascending: false })
++        .limit(LIMIT),
++      supabase.rpc('household_roommates'),
++    ]).then(([chores, people]) => {
++      setRows(chores.data ?? []);
++      const map: Record<string, string> = {};
++      for (const p of people.data ?? []) map[p.user_id] = p.display_name.split(' ')[0] || 'Roommate';
++      setNames(map);
++    });
++  }, [household]);
++
++  // 2. each chore = an "added" moment + (maybe) a "done" moment, newest first,
++  //    filtered by the search box, grouped by day
++  const sections = useMemo(() => {
++    const q = query.trim().toLowerCase();
++    const events: Event[] = [];
++    for (const r of rows ?? []) {
++      if (q && !r.title.toLowerCase().includes(q)) continue;
++      events.push({ key: `${r.id}-a`, kind: 'added', who: r.created_by, title: r.title, at: r.created_at });
++      if (r.done_at) events.push({ key: `${r.id}-d`, kind: 'done', who: r.done_by, title: r.title, at: r.done_at });
++    }
++    events.sort((a, b) => (a.at < b.at ? 1 : -1));
++    const byDay = new Map<string, Event[]>();
++    for (const e of events) {
++      const day = toDateString(new Date(e.at));
++      byDay.set(day, [...(byDay.get(day) ?? []), e]);
++    }
++    return [...byDay.entries()].map(([day, data]) => ({ title: dayLabel(day), data }));
++  }, [rows, query]);
++
++  const who = (id: string | null) =>
++    !id ? 'Someone' : id === myId ? 'You' : names[id] ?? 'A former roommate';
++
++  return (
++    <View style={s.page}>
++      <TopBar title="House history" left={{ label: 'Settings', onPress: onBack }} />
++      {/* 3. search */}
++      <View style={[styles.search, { backgroundColor: theme.backgroundElement }]}>
++        <SymbolView name="magnifyingglass" size={15} tintColor={theme.textSecondary} />
++        <TextInput
++          value={query}
++          onChangeText={setQuery}
++          placeholder="Search chores"
++          placeholderTextColor={theme.textSecondary}
++          clearButtonMode="while-editing"
++          returnKeyType="search"
++          style={[styles.searchInput, { color: theme.text }]}
++        />
++      </View>
++
++      {rows === null ? (
++        <ActivityIndicator style={styles.loading} color={theme.accent} />
++      ) : (
++        <SectionList
++          sections={sections}
++          keyExtractor={(e) => e.key}
++          keyboardDismissMode="on-drag"
++          contentContainerStyle={styles.list}
++          stickySectionHeadersEnabled={false}
++          // 4. "Today", "Yesterday", "Mon, Dec 7"
++          renderSectionHeader={({ section }) => (
++            <ThemedText type="smallBold" themeColor="textSecondary" style={styles.day}>
++              {section.title}
++            </ThemedText>
++          )}
++          // 5. one moment: icon, "Meow did Dishes", the time
++          renderItem={({ item }) => (
++            <View style={[styles.row, { backgroundColor: theme.backgroundElement }]}>
++              <SymbolView
++                name={item.kind === 'done' ? 'checkmark.circle.fill' : 'plus.circle.fill'}
++                size={22}
++                tintColor={item.kind === 'done' ? theme.success : theme.accent}
++              />
++              <ThemedText style={styles.flex} numberOfLines={2}>
++                <ThemedText style={styles.bold}>{who(item.who)}</ThemedText>
++                {item.kind === 'done' ? ' did ' : ' added '}
++                <ThemedText style={styles.bold}>{item.title}</ThemedText>
++              </ThemedText>
++              <ThemedText type="small" themeColor="textSecondary">
++                {new Date(item.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
++              </ThemedText>
++            </View>
++          )}
++          ListEmptyComponent={
++            <ThemedText themeColor="textSecondary" style={styles.empty}>
++              {query ? `Nothing called "${query.trim()}" yet` : 'Nothing here yet. Add a chore!'}
++            </ThemedText>
++          }
++        />
++      )}
++    </View>
++  );
++}
++
++// "2026-12-07" -> "Today" / "Yesterday" / "Mon, Dec 7"
++function dayLabel(day: string) {
++  if (day === daysFromToday(0)) return 'Today';
++  if (day === daysFromToday(-1)) return 'Yesterday';
++  return new Date(`${day}T12:00:00`).toLocaleDateString(undefined, {
++    weekday: 'short',
++    month: 'short',
++    day: 'numeric',
++  });
++}
++
++const styles = StyleSheet.create({
++  flex: { flex: 1 },
++  bold: { fontWeight: 700 },
++  search: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: Spacing.two,
++    marginHorizontal: Spacing.three,
++    paddingHorizontal: Spacing.three,
++    height: 42,
++    borderRadius: 21,
++  },
++  searchInput: { flex: 1, fontSize: 16 },
++  loading: { marginTop: Spacing.five },
++  list: { padding: Spacing.three, gap: 6, paddingBottom: Spacing.six },
++  day: { fontFamily: Fonts.rounded, paddingHorizontal: Spacing.two, paddingTop: Spacing.three, paddingBottom: 4 },
++  row: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: Spacing.three,
++    paddingHorizontal: Spacing.three,
++    paddingVertical: 12,
++    borderRadius: 16,
++  },
++  empty: { textAlign: 'center', marginTop: Spacing.five },
++});
+diff --git a/src/components/settings/settings-screen.tsx b/src/components/settings/settings-screen.tsx
+index 1204b74..c6ecb60 100644
+--- a/src/components/settings/settings-screen.tsx
++++ b/src/components/settings/settings-screen.tsx
+@@ -5,7 +5,8 @@
+   your vibe live on the Profile screen.) The whole layout is there already.
+   Rows marked "Soon" show a little message for now and get built one by one.
+   - You: name, photo, email, phone, password (pages in settings/account.tsx)
+-  - Your home, Look & feel, Heads-ups (notifications), Safety, Help
++  - Your home (name, take turns buying, Away mode, House history...),
++    Look & feel, Heads-ups (notifications), Safety, Help
+   - Sign out, with our own "are you sure?" sheet (no plain iPhone pop-up)
+ */
+ import Constants from 'expo-constants';
+@@ -15,6 +16,8 @@ import { Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+ import Animated, { SlideInLeft, SlideInRight } from 'react-native-reanimated';
+ 
+ import { ActionSheet, type SheetSpec, Toast } from '@/components/ui/action-sheet';
++import { AwayPage } from '@/components/settings/away';
++import { HistoryPage } from '@/components/settings/history';
+ import { EmailPage, NamePage, PasswordPage, PhonePage } from '@/components/settings/account';
+ import { DeleteHousePage, HouseNamePage } from '@/components/settings/home';
+ import { ThemePage } from '@/components/settings/theme';
+@@ -24,6 +27,7 @@ import { Fonts, Spacing, Themes } from '@/constants/theme';
+ import { useHousehold } from '@/hooks/use-household';
+ import { useTheme } from '@/hooks/use-theme';
+ import { useAppearance } from '@/lib/appearance';
++import { daysFromToday, friendlyDue } from '@/lib/dates';
+ import { supabase } from '@/lib/supabase';
+ 
+ type Props = {
+@@ -36,7 +40,17 @@ type Props = {
+   startPage?: 'house'; // open straight on a page (Profile's house name pencil)
+ };
+ 
+-type Page = 'main' | 'name' | 'email' | 'password' | 'phone' | 'theme' | 'house' | 'deleteHouse';
++type Page =
++  | 'main'
++  | 'name'
++  | 'email'
++  | 'password'
++  | 'phone'
++  | 'theme'
++  | 'house'
++  | 'away'
++  | 'history'
++  | 'deleteHouse';
+ 
+ // rows that line up after the 29px icon get a longer divider inset
+ const ICON_INSET = Spacing.three + 32 + Spacing.three;
+@@ -118,6 +132,8 @@ function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit
+ 
+   // 3c. reset the invite code (owner and admins only), asks first
+   const canManage = household?.role === 'owner' || household?.role === 'admin';
++  const awayUntil =
++    household?.away_until && household.away_until >= daysFromToday(0) ? household.away_until : null;
+   function confirmReset() {
+     if (!canManage) return say('Only the owner or an admin can reset the code');
+     setSheet({
+@@ -159,6 +175,8 @@ function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit
+         {page === 'phone' && <PhonePage onBack={back} onDone={doneWith} />}
+         {page === 'theme' && <ThemePage onBack={back} />}
+         {page === 'house' && <HouseNamePage onBack={back} onDone={doneWith} />}
++        {page === 'away' && <AwayPage onBack={back} onDone={doneWith} />}
++        {page === 'history' && <HistoryPage onBack={back} />}
+         {page === 'deleteHouse' && <DeleteHousePage onBack={back} onDeleted={onClose} />}
+       </Animated.View>
+     );
+@@ -206,6 +224,15 @@ function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit
+             onChange={setTurns}
+           />
+           <Divider inset={ICON_INSET} />
++          <Row
++            icon="airplane"
++            label="Away mode"
++            value={awayUntil ? `Until ${friendlyDue(awayUntil)}` : 'Off'}
++            onPress={() => setPage('away')}
++          />
++          <Divider inset={ICON_INSET} />
++          <Row icon="clock.fill" label="House history" onPress={() => setPage('history')} />
++          <Divider inset={ICON_INSET} />
+           <Row icon="trophy.fill" label="Weekly recap" soon onPress={soon('The weekly recap')} />
+           <Divider inset={ICON_INSET} />
+           <Row
+diff --git a/src/components/tasks/chore-sheet.tsx b/src/components/tasks/chore-sheet.tsx
+index 99785a8..681b1c3 100644
+--- a/src/components/tasks/chore-sheet.tsx
++++ b/src/components/tasks/chore-sheet.tsx
+@@ -10,8 +10,10 @@
+   New chore: under the title, small pills with the house's usual chores
+   (titles that START with what you type, most-done first). One tap fills
+   the title and last time's effort, and its history stays together.
+-  Fields: title (required), note, who (or anyone), urgency, effort, when,
+-  repeat (Daily, Weekly... the next one appears by itself once it's done).
++  Fields: title (required), note, who (or anyone), urgency, effort, when
++  (+ Custom opens a calendar), repeat (Daily, Weekly, Monthly, or Custom:
++  every N days/weeks/months) and Take turns (next one goes to the next
++  roommate). Roommates who are away say "· away".
+   Points are hidden here, so nobody picks Big just for points:
+     points = size (Quick 1, Medium 2, Big 3) + 1 bonus if it's Urgent.
+   We guess the effort from the title as you type (effort-guess.ts) until you
+@@ -28,21 +30,24 @@ import {
+   Pressable,
+   ScrollView,
+   StyleSheet,
++  Switch,
+   TextInput,
+   View,
+ } from 'react-native';
+ 
++import { Calendar } from '@/components/ui/calendar';
+ import { Chip } from '@/components/ui/chip';
+ import { ThemedText } from '@/components/ui/themed-text';
+ import { ThemedView } from '@/components/ui/themed-view';
+ import { Fonts, Spacing } from '@/constants/theme';
+-import type { Chore, NewChore, Roommate, Urgency } from '@/hooks/use-chores';
++import { type Chore, isAway, type NewChore, type Roommate, type Urgency } from '@/hooks/use-chores';
+ import { useHousehold } from '@/hooks/use-household';
+ import { useSession } from '@/hooks/use-session';
+ import { useTheme } from '@/hooks/use-theme';
+ import { daysFromToday, friendlyDue, timeAgo } from '@/lib/dates';
+ import { supabase } from '@/lib/supabase';
+ import { guessPoints } from '@/lib/effort-guess';
++import { type Repeat, repeatLabel, repeatPresets, type RepeatUnit, sameRepeat } from '@/lib/repeat';
+ 
+ type Props = {
+   visible: boolean;
+@@ -63,19 +68,6 @@ const dueOptions: { label: string; days: number | null }[] = [
+   { label: 'Next week', days: 7 },
+ ];
+ 
+-// repeat choices: label + days between (null = just once)
+-export const repeatOptions: { label: string; days: number | null }[] = [
+-  { label: 'Never', days: null },
+-  { label: 'Daily', days: 1 },
+-  { label: 'Every 2 days', days: 2 },
+-  { label: 'Weekly', days: 7 },
+-  { label: 'Every 2 weeks', days: 14 },
+-];
+-
+-// "Daily", "Every 2 days"... for a row or the history
+-export const repeatLabel = (days: number) =>
+-  repeatOptions.find((o) => o.days === days)?.label ?? `Every ${days} days`;
+-
+ // hidden points: the size, plus 1 for urgent chores (someone jumped on it fast)
+ const URGENT_BONUS = 1;
+ export const pointsFor = (size: number, urgency: Urgency) =>
+@@ -109,7 +101,15 @@ export function ChoreSheet({
+   const [assignedTo, setAssignedTo] = useState<string | null>(chore?.assigned_to ?? null);
+   const [urgency, setUrgency] = useState<Urgency>(chore?.urgency ?? 'normal');
+   const [dueDate, setDueDate] = useState<string | null>(chore?.due_date ?? null);
+-  const [repeat, setRepeat] = useState<number | null>(chore?.repeat_days ?? null);
++  const [repeat, setRepeat] = useState<Repeat | null>(
++    chore?.repeat_every ? { every: chore.repeat_every, unit: chore.repeat_unit } : null,
++  );
++  const [takeTurns, setTakeTurns] = useState(chore?.take_turns ?? false);
++  // the stepper ("Every 3 days") shows for anything that isn't a quick pick
++  const [customRepeat, setCustomRepeat] = useState(
++    !!repeat && !repeatPresets.some((p) => sameRepeat(p.repeat, repeat)),
++  );
++  const [pickDay, setPickDay] = useState(false); // the "+ Custom" calendar is open
+   // the size (1-3). A saved chore's points include the urgent bonus, so take it off again
+   const [points, setPoints] = useState(
+     chore ? Math.min(3, Math.max(1, chore.points - (chore.urgency === 'urgent' ? URGENT_BONUS : 0))) : 1,
+@@ -210,7 +210,9 @@ export function ChoreSheet({
+       urgency,
+       due_date: dueDate,
+       points: pointsFor(points, urgency),
+-      repeat_days: repeat,
++      repeat_every: repeat?.every ?? null,
++      repeat_unit: repeat?.unit ?? 'day',
++      take_turns: !!repeat && takeTurns,
+     });
+     setBusy(false);
+     // 23505 = the database's no-doubles rule (partZ3.sql)
+@@ -228,6 +230,9 @@ export function ChoreSheet({
+       setUrgency('normal');
+       setDueDate(null);
+       setRepeat(null);
++      setTakeTurns(false);
++      setCustomRepeat(false);
++      setPickDay(false);
+       setPoints(1);
+       setPickedSize(false);
+       setGuessed(false);
+@@ -374,7 +379,8 @@ export function ChoreSheet({
+                 key={r.user_id}
+                 label={
+                   (r.user_id === suggestion?.userId ? '✨ ' : '') +
+-                  (r.display_name.split(' ')[0] || 'Roommate')
++                  (r.display_name.split(' ')[0] || 'Roommate') +
++                  (isAway(r) ? ' · away' : '')
+                 }
+                 selected={assignedTo === r.user_id}
+                 onPress={() => setAssignedTo(r.user_id)}
+@@ -444,37 +450,116 @@ export function ChoreSheet({
+                 <Chip
+                   key={o.label}
+                   label={o.label}
+-                  selected={dueDate === value}
+-                  onPress={() => setDueDate(value)}
++                  selected={dueDate === value && !pickDay}
++                  onPress={() => {
++                    setDueDate(value);
++                    setPickDay(false);
++                  }}
+                 />
+               );
+             })}
+-            {customDue && dueDate && (
+-              <Chip label={friendlyDue(dueDate)} selected onPress={() => {}} />
+-            )}
++            {/* + Custom opens a calendar; once picked it shows the day ("Fri, Dec 12") */}
++            <Chip
++              label={customDue && dueDate ? friendlyDue(dueDate) : '+ Custom'}
++              selected={pickDay || customDue}
++              onPress={() => setPickDay(!pickDay)}
++            />
+           </View>
++          {pickDay && (
++            <Calendar
++              value={dueDate}
++              // an old date stays pickable when editing an overdue chore
++              min={dueDate && dueDate < daysFromToday(0) ? dueDate : undefined}
++              onChange={(day) => {
++                setDueDate(day);
++                setPickDay(false);
++              }}
++            />
++          )}
+ 
+           <ThemedText type="smallBold" themeColor="textSecondary">
+             REPEAT
+           </ThemedText>
+           <View style={styles.chips}>
+-            {repeatOptions.map((o) => (
++            {repeatPresets.map((o) => (
+               <Chip
+                 key={o.label}
+                 label={o.label}
+-                selected={repeat === o.days}
++                selected={!customRepeat && sameRepeat(repeat, o.repeat)}
+                 onPress={() => {
+-                  setRepeat(o.days);
++                  setRepeat(o.repeat);
++                  setCustomRepeat(false);
+                   // repeating needs a start: no date yet = today
+-                  if (o.days !== null && dueDate === null) setDueDate(daysFromToday(0));
++                  if (o.repeat && dueDate === null) setDueDate(daysFromToday(0));
+                 }}
+               />
+             ))}
++            <Chip
++              label="Custom…"
++              selected={customRepeat}
++              onPress={() => {
++                setCustomRepeat(true);
++                setRepeat(repeat ?? { every: 3, unit: 'day' });
++                if (dueDate === null) setDueDate(daysFromToday(0));
++              }}
++            />
+           </View>
++
++          {/* custom: Every [–] 3 [+]  Days / Weeks / Months */}
++          {customRepeat && repeat && (
++            <View style={[styles.stepperCard, { backgroundColor: theme.backgroundElement }]}>
++              <ThemedText style={styles.rounded}>Every</ThemedText>
++              <Pressable
++                onPress={() => setRepeat({ ...repeat, every: Math.max(1, repeat.every - 1) })}
++                hitSlop={8}
++                accessibilityLabel="Fewer"
++                style={[styles.stepButton, { backgroundColor: theme.backgroundSelected }]}>
++                <SymbolView name="minus" size={13} weight="bold" tintColor={theme.text} />
++              </Pressable>
++              <ThemedText style={styles.stepNumber}>{repeat.every}</ThemedText>
++              <Pressable
++                onPress={() => setRepeat({ ...repeat, every: Math.min(99, repeat.every + 1) })}
++                hitSlop={8}
++                accessibilityLabel="More"
++                style={[styles.stepButton, { backgroundColor: theme.backgroundSelected }]}>
++                <SymbolView name="plus" size={13} weight="bold" tintColor={theme.text} />
++              </Pressable>
++              <View style={styles.units}>
++                {(['day', 'week', 'month'] as RepeatUnit[]).map((u) => (
++                  <Chip
++                    key={u}
++                    label={`${u[0].toUpperCase()}${u.slice(1)}${repeat.every === 1 ? '' : 's'}`}
++                    selected={repeat.unit === u}
++                    onPress={() => setRepeat({ ...repeat, unit: u })}
++                  />
++                ))}
++              </View>
++            </View>
++          )}
++
+           {repeat !== null && (
+-            <ThemedText type="small" themeColor="textSecondary">
+-              When it's done, the next one goes on the list by itself.
+-            </ThemedText>
++            <>
++              {/* take turns: the next one goes to the next roommate (skips anyone away) */}
++              {roommates.length > 1 && (
++                <View style={[styles.turnsRow, { backgroundColor: theme.backgroundElement }]}>
++                  <SymbolView name="arrow.triangle.2.circlepath" size={17} tintColor={theme.accent} />
++                  <View style={styles.flex}>
++                    <ThemedText>Take turns</ThemedText>
++                    <ThemedText type="small" themeColor="textSecondary">
++                      Each time it's done, the next roommate is up
++                    </ThemedText>
++                  </View>
++                  <Switch
++                    value={takeTurns}
++                    onValueChange={setTakeTurns}
++                    trackColor={{ true: theme.accent }}
++                  />
++                </View>
++              )}
++              <ThemedText type="small" themeColor="textSecondary">
++                {repeatLabel(repeat)}. When it's done, the next one goes on the list by itself.
++              </ThemedText>
++            </>
+           )}
+ 
+             </>
+@@ -500,11 +585,11 @@ export function ChoreSheet({
+                   color={theme.textSecondary}
+                   text={chore.assigned_to ? `For ${firstName(chore.assigned_to)}` : 'For anyone'}
+                 />
+-                {chore.repeat_days && (
++                {chore.repeat_every && (
+                   <HistoryLine
+                     icon="repeat"
+                     color={theme.textSecondary}
+-                    text={`Repeats ${repeatLabel(chore.repeat_days).toLowerCase()}`}
++                    text={`Repeats ${repeatLabel({ every: chore.repeat_every, unit: chore.repeat_unit }).toLowerCase()}${chore.take_turns ? ', taking turns' : ''}`}
+                   />
+                 )}
+                 {chore.done_at && (
+@@ -637,6 +722,25 @@ const styles = StyleSheet.create({
+     borderRadius: 14,
+   },
+   pillText: { fontWeight: 600, fontFamily: Fonts.rounded, flexShrink: 1 },
++  stepperCard: {
++    flexDirection: 'row',
++    flexWrap: 'wrap',
++    alignItems: 'center',
++    gap: Spacing.two,
++    borderRadius: 20,
++    padding: Spacing.three,
++  },
++  stepButton: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
++  stepNumber: { minWidth: 28, textAlign: 'center', fontSize: 20, fontWeight: 800, fontFamily: Fonts.rounded },
++  units: { flexDirection: 'row', gap: 6, flexBasis: '100%', marginTop: 4 },
++  turnsRow: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: Spacing.three,
++    borderRadius: 20,
++    paddingHorizontal: Spacing.three,
++    paddingVertical: 12,
++  },
+   deleteButton: {
+     flexDirection: 'row',
+     alignItems: 'center',
+diff --git a/src/components/tasks/note-sheet.tsx b/src/components/tasks/note-sheet.tsx
+new file mode 100644
+index 0000000..b873a21
+--- /dev/null
++++ b/src/components/tasks/note-sheet.tsx
+@@ -0,0 +1,91 @@
++/*
++  NOTE SHEET: a small card that slides up with the keyboard to add a short
++  note to a shopping item ("2x", "oat", "the big one"). Return or Save keeps
++  it, an empty note clears it. Tap outside to cancel.
++*/
++import { useState } from 'react';
++import {
++  KeyboardAvoidingView,
++  Modal,
++  Pressable,
++  StyleSheet,
++  TextInput,
++  View,
++} from 'react-native';
++
++import { ThemedText } from '@/components/ui/themed-text';
++import { Fonts, Spacing } from '@/constants/theme';
++import { useTheme } from '@/hooks/use-theme';
++
++type Props = {
++  item: { name: string; note: string } | null; // null = closed
++  onSave: (note: string) => void;
++  onClose: () => void;
++};
++
++export function NoteSheet({ item, onSave, onClose }: Props) {
++  return (
++    <Modal visible={item !== null} transparent animationType="fade" onRequestClose={onClose}>
++      {item && <Card item={item} onSave={onSave} onClose={onClose} />}
++    </Modal>
++  );
++}
++
++function Card({ item, onSave, onClose }: Props & { item: { name: string; note: string } }) {
++  const theme = useTheme();
++  const [note, setNote] = useState(item.note);
++  const save = () => {
++    onSave(note.trim());
++    onClose();
++  };
++
++  return (
++    // 1. dimmed background (tap = cancel), card pinned above the keyboard
++    <KeyboardAvoidingView behavior="padding" style={styles.fill}>
++      <Pressable style={styles.dim} onPress={onClose} accessibilityLabel="Cancel" />
++      <View style={[styles.card, { backgroundColor: theme.background }]}>
++        <ThemedText type="smallBold" style={styles.title} numberOfLines={1}>
++          Note for {item.name}
++        </ThemedText>
++        {/* 2. the note box: short on purpose, it shows under the item */}
++        <TextInput
++          value={note}
++          onChangeText={setNote}
++          placeholder='Like "2x" or "oat milk"'
++          placeholderTextColor={theme.textSecondary}
++          maxLength={40}
++          autoFocus
++          returnKeyType="done"
++          onSubmitEditing={save}
++          style={[styles.input, { backgroundColor: theme.backgroundElement, color: theme.text }]}
++        />
++        {/* 3. Cancel / Save */}
++        <View style={styles.buttons}>
++          <Pressable onPress={onClose} hitSlop={10} style={styles.button}>
++            <ThemedText themeColor="textSecondary">Cancel</ThemedText>
++          </Pressable>
++          <Pressable onPress={save} hitSlop={10} style={[styles.button, { backgroundColor: theme.accent }]}>
++            <ThemedText style={styles.saveText}>Save</ThemedText>
++          </Pressable>
++        </View>
++      </View>
++    </KeyboardAvoidingView>
++  );
++}
++
++const styles = StyleSheet.create({
++  fill: { flex: 1, justifyContent: 'flex-end' },
++  dim: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0,0,0,0.35)' },
++  card: {
++    borderTopLeftRadius: 26,
++    borderTopRightRadius: 26,
++    padding: Spacing.four,
++    paddingBottom: Spacing.three,
++    gap: Spacing.three,
++  },
++  title: { fontFamily: Fonts.rounded, fontSize: 17 },
++  input: { borderRadius: 16, paddingHorizontal: Spacing.three, height: 50, fontSize: 17 },
++  buttons: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.two },
++  button: { paddingHorizontal: 18, height: 40, borderRadius: 20, justifyContent: 'center' },
++  saveText: { color: '#fff', fontWeight: 700, fontFamily: Fonts.rounded },
++});
+diff --git a/src/components/tasks/shopping-list.tsx b/src/components/tasks/shopping-list.tsx
+index ff0694a..00303a4 100644
+--- a/src/components/tasks/shopping-list.tsx
++++ b/src/components/tasks/shopping-list.tsx
+@@ -11,7 +11,9 @@
+     for the buyer, for a wrong tap.
+   - Each thing shows up once: no 5 milks on the list, and no 3 milks in
+     "Recently bought" (the database makes sure, see partX.sql).
+-  - Swipe right = bought, a long swipe left = remove (with Undo for 4 seconds). Long-press removes too. No plain iPhone pop-ups, our own sheet.
++  - Swipe right = bought. Swipe left shows Note ("2x", "oat", shown next
++    to the name) and Remove (with Undo for 4 seconds). Long-press has the
++    same. No plain iPhone pop-ups, our own sheets.
+   - The keyboard stays open for adding several things in a row; scroll the
+     list or hit return on an empty box to close it.
+ */
+@@ -30,6 +32,7 @@ import {
+ 
+ import { ActionSheet, type SheetSpec, Toast, type ToastSpec } from '@/components/ui/action-sheet';
+ import { Chip } from '@/components/ui/chip';
++import { NoteSheet } from '@/components/tasks/note-sheet';
+ import { SwipeRow } from '@/components/tasks/swipe-row';
+ import { ThemedText } from '@/components/ui/themed-text';
+ import { Spacing } from '@/constants/theme';
+@@ -43,7 +46,7 @@ import { itemKey, usuals, whoseTurn } from '@/lib/shopping-turns';
+ 
+ type Props = {
+   nameOf: (userId: string | null) => string;
+-  memberIds: string[]; // everyone in the household, for "whose turn"
++  memberIds: string[]; // everyone home right now, for "whose turn" (away people skip a turn)
+ };
+ 
+ export function ShoppingList({ nameOf, memberIds }: Props) {
+@@ -51,7 +54,9 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
+   const { session } = useSession();
+   const myId = session?.user.id;
+   const { household } = useHousehold();
+-  const { items, purchases, loading, reload, addItem, toggleBought, removeItem } = useShopping();
++  const { items, purchases, loading, reload, addItem, toggleBought, setNote, removeItem } =
++    useShopping();
++  const [noteFor, setNoteFor] = useState<ShoppingItem | null>(null); // the note card is open
+   const [text, setText] = useState('');
+   const [refreshing, setRefreshing] = useState(false);
+   const [sheet, setSheet] = useState<SheetSpec | null>(null);
+@@ -107,11 +112,14 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
+     setRefreshing(false);
+   }
+ 
+-  // 5. long-press -> "Remove milk?"
++  // 5. long-press -> Add note / Remove
+   function confirmRemove(item: ShoppingItem) {
+     setSheet({
+-      title: `Remove "${item.name}"?`,
++      title: item.name,
+       options: [
++        ...(item.bought_at
++          ? []
++          : [{ label: item.note ? 'Edit note' : 'Add note', icon: 'note.text' as const, run: () => setNoteFor(item) }]),
+         { label: 'Remove', icon: 'trash', destructive: true, run: () => remove(item) },
+       ],
+     });
+@@ -144,12 +152,15 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
+   function renderNeeded({ item }: { item: ShoppingItem }) {
+     const info = whoseTurn(item.name, purchases, memberIds);
+     const turns = household?.take_turns !== false;
+-    // swipe right = bought, swipe left = remove
++    // swipe right = bought, swipe left shows [Note] [Remove]
+     return (
+       <SwipeRow
+         onDone={() => toggleBought(item)}
+         doneLabel="Bought"
+-        onDelete={() => remove(item)}>
++        buttons={[
++          { label: 'Note', icon: 'note.text', color: theme.accent, onPress: () => setNoteFor(item) },
++          { label: 'Remove', icon: 'trash', color: theme.danger, onPress: () => remove(item) },
++        ]}>
+       <Pressable
+         onPress={() => {
+           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+@@ -159,7 +170,12 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
+         style={[styles.row, { backgroundColor: theme.backgroundElement }]}>
+         <SymbolView name="circle" size={26} tintColor={theme.textSecondary} />
+         <View style={styles.rowText}>
+-          <ThemedText>{item.name}</ThemedText>
++          <ThemedText>
++            {item.name}
++            {item.note !== '' && (
++              <ThemedText themeColor="textSecondary"> · {item.note}</ThemedText>
++            )}
++          </ThemedText>
+           {info && (
+             <ThemedText type="small" themeColor="textSecondary">
+               {turns && (
+@@ -266,6 +282,11 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
+         ListFooterComponent={recentSection}
+       />
+       <ActionSheet spec={sheet} onClose={() => setSheet(null)} />
++      <NoteSheet
++        item={noteFor}
++        onSave={(note) => noteFor && setNote(noteFor, note)}
++        onClose={() => setNoteFor(null)}
++      />
+       <Toast toast={toast} />
+     </View>
+   );
+diff --git a/src/components/tasks/swipe-row.tsx b/src/components/tasks/swipe-row.tsx
+index 144f683..a116c36 100644
+--- a/src/components/tasks/swipe-row.tsx
++++ b/src/components/tasks/swipe-row.tsx
+@@ -2,16 +2,16 @@
+   SWIPE ROW: swipe a list row like in iPhone Mail and Reminders.
+   - Swipe RIGHT -> green "Done" (or "Bought") behind it. Let go past the
+     line and it happens, with a tiny tap (haptic).
+-  - Swipe LEFT  -> red "Delete" behind it, but you have to pull much
+-    further (a small swipe just springs back), so it can't happen by accident.
+-    The screen then shows an Undo pill anyway.
+-  Either side can be left out (no onDone = no right swipe).
++  - Swipe LEFT  -> the row stops open and shows buttons, like Mail:
++    e.g. [Tomorrow] [Delete] for a chore, [Note] [Remove] for shopping.
++    Nothing happens until you tap one, so a quick swipe can't delete things.
++    Tapping anywhere else (or swiping back) closes it.
+   Used by to-do chores and the shopping list.
+ */
+ import * as Haptics from 'expo-haptics';
+ import { type SFSymbol, SymbolView } from 'expo-symbols';
+ import { type ReactNode, useRef } from 'react';
+-import { StyleSheet, View } from 'react-native';
++import { Pressable, StyleSheet, View } from 'react-native';
+ import Swipeable, { type SwipeableMethods } from 'react-native-gesture-handler/ReanimatedSwipeable';
+ import Animated, { type SharedValue, interpolate, useAnimatedStyle } from 'react-native-reanimated';
+ 
+@@ -19,46 +19,29 @@ import { ThemedText } from '@/components/ui/themed-text';
+ import { Fonts } from '@/constants/theme';
+ import { useTheme } from '@/hooks/use-theme';
+ 
++export type SwipeButton = { label: string; icon: SFSymbol; color: string; onPress: () => void };
++
+ type Props = {
+   children: ReactNode;
+   onDone?: () => void;
+   doneLabel?: string;
+-  onDelete?: () => void;
++  buttons?: SwipeButton[]; // shown when you swipe left, right to left: the last one is on the edge
+ };
+ 
+-const ACTION_WIDTH = 92;
+-const DELETE_WIDTH = 190; // delete needs a long pull, about 2/3 of the row
++const DONE_WIDTH = 92;
++const BUTTON_WIDTH = 78;
+ 
+-// 1. what shows behind the row: a colored panel, icon + word, growing in as you drag
+-function Action({
+-  progress,
+-  color,
+-  icon,
+-  label,
+-  side,
+-  width,
+-}: {
+-  progress: SharedValue<number>;
+-  color: string;
+-  icon: SFSymbol;
+-  label: string;
+-  side: 'left' | 'right';
+-  width: number;
+-}) {
++// 1. the green "Done" panel on the left, growing in as you drag
++function DonePanel({ progress, color, label }: { progress: SharedValue<number>; color: string; label: string }) {
+   const style = useAnimatedStyle(() => ({
+     opacity: interpolate(progress.value, [0, 0.4, 1], [0, 1, 1], 'clamp'),
+     transform: [{ scale: interpolate(progress.value, [0, 1], [0.6, 1], 'clamp') }],
+   }));
+   return (
+-    <View
+-      style={[
+-        styles.action,
+-        { backgroundColor: color, width },
+-        side === 'left' ? styles.leftAction : styles.rightAction,
+-      ]}>
+-      <Animated.View style={[styles.actionInner, style]}>
+-        <SymbolView name={icon} size={20} tintColor="#fff" />
+-        <ThemedText type="small" style={styles.actionText}>
++    <View style={[styles.done, { backgroundColor: color }]}>
++      <Animated.View style={[styles.inner, style]}>
++        <SymbolView name="checkmark" size={20} tintColor="#fff" />
++        <ThemedText type="small" style={styles.label}>
+           {label}
+         </ThemedText>
+       </Animated.View>
+@@ -66,7 +49,7 @@ function Action({
+   );
+ }
+ 
+-export function SwipeRow({ children, onDone, doneLabel = 'Done', onDelete }: Props) {
++export function SwipeRow({ children, onDone, doneLabel = 'Done', buttons }: Props) {
+   const theme = useTheme();
+   const ref = useRef<SwipeableMethods>(null);
+   // 2. how far the row moved (+ = to the right), so we know which side opened
+@@ -76,8 +59,8 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', onDelete }: Pro
+     <Swipeable
+       ref={ref}
+       friction={1.6}
+-      leftThreshold={ACTION_WIDTH * 0.8}
+-      rightThreshold={DELETE_WIDTH * 0.9}
++      leftThreshold={DONE_WIDTH * 0.8}
++      rightThreshold={BUTTON_WIDTH * 0.6}
+       overshootLeft={false}
+       overshootRight={false}
+       containerStyle={styles.container}
+@@ -85,43 +68,48 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', onDelete }: Pro
+         onDone
+           ? (progress, translation) => {
+               moved.current = translation;
+-              return (
+-                <Action
+-                  progress={progress}
+-                  color={theme.success}
+-                  icon="checkmark"
+-                  label={doneLabel}
+-                  side="left"
+-                  width={ACTION_WIDTH}
+-                />
+-              );
++              return <DonePanel progress={progress} color={theme.success} label={doneLabel} />;
+             }
+           : undefined
+       }
+       renderRightActions={
+-        onDelete
+-          ? (progress, translation) => {
++        buttons?.length
++          ? (_progress, translation) => {
+               moved.current = translation;
+               return (
+-                <Action
+-                  progress={progress}
+-                  color={theme.danger}
+-                  icon="trash"
+-                  label="Delete"
+-                  side="right"
+-                  width={DELETE_WIDTH}
+-                />
++                <View style={styles.buttons}>
++                  {buttons.map((b) => (
++                    <Pressable
++                      key={b.label}
++                      accessibilityLabel={b.label}
++                      onPress={() => {
++                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
++                        ref.current?.close();
++                        b.onPress();
++                      }}
++                      style={({ pressed }) => [
++                        styles.button,
++                        { backgroundColor: b.color },
++                        pressed && styles.pressed,
++                      ]}>
++                      <SymbolView name={b.icon} size={19} tintColor="#fff" />
++                      <ThemedText type="small" style={styles.label}>
++                        {b.label}
++                      </ThemedText>
++                    </Pressable>
++                  ))}
++                </View>
+               );
+             }
+           : undefined
+       }
+-      // 3. let go past the line: do it, tap, and slide back
++      // 3. swiped right past the line: done, tap, slide back.
++      //    Swiped left: stay open so you can pick a button.
+       onSwipeableOpen={() => {
+-        const toTheRight = (moved.current?.value ?? 0) > 0;
++        if ((moved.current?.value ?? 0) <= 0) return;
+         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+         ref.current?.close();
+-        if (toTheRight) onDone?.();
+-        else onDelete?.();
++        onDone?.();
+       }}>
+       {children}
+     </Swipeable>
+@@ -130,9 +118,10 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', onDelete }: Pro
+ 
+ const styles = StyleSheet.create({
+   container: { borderRadius: 16, overflow: 'hidden' },
+-  action: { justifyContent: 'center' },
+-  leftAction: { alignItems: 'flex-start', paddingLeft: 22 },
+-  rightAction: { alignItems: 'flex-end', paddingRight: 22 },
+-  actionInner: { alignItems: 'center', gap: 2 },
+-  actionText: { color: '#fff', fontWeight: 700, fontFamily: Fonts.rounded, fontSize: 12 },
++  done: { width: DONE_WIDTH, justifyContent: 'center', alignItems: 'flex-start', paddingLeft: 22 },
++  inner: { alignItems: 'center', gap: 2 },
++  buttons: { flexDirection: 'row' },
++  button: { width: BUTTON_WIDTH, alignItems: 'center', justifyContent: 'center', gap: 2 },
++  label: { color: '#fff', fontWeight: 700, fontFamily: Fonts.rounded, fontSize: 12 },
++  pressed: { opacity: 0.75 },
+ });
+diff --git a/src/components/ui/calendar.tsx b/src/components/ui/calendar.tsx
+new file mode 100644
+index 0000000..6ec899b
+--- /dev/null
++++ b/src/components/ui/calendar.tsx
+@@ -0,0 +1,122 @@
++/*
++  CALENDAR: a small month view to pick a day, in the Housemood look.
++  ‹ December 2026 › on top, Mon-Sun grid below. Today has a ring, the picked
++  day is filled. Days before `min` are faded and can't be picked.
++  Used for "+ Custom" due dates and Away mode.
++*/
++import { SymbolView } from 'expo-symbols';
++import { useState } from 'react';
++import { Pressable, StyleSheet, View } from 'react-native';
++
++import { ThemedText } from '@/components/ui/themed-text';
++import { Fonts, Spacing } from '@/constants/theme';
++import { useTheme } from '@/hooks/use-theme';
++import { daysFromToday, toDateString } from '@/lib/dates';
++
++type Props = {
++  value: string | null; // "2026-12-10"
++  onChange: (day: string) => void;
++  min?: string; // earliest day you can pick (default: today)
++  max?: string; // latest day (optional)
++};
++
++const WEEKDAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
++
++export function Calendar({ value, onChange, min = daysFromToday(0), max }: Props) {
++  const theme = useTheme();
++  const today = daysFromToday(0);
++  // 1. which month we're looking at (starts on the picked day, or today)
++  const start = new Date(`${value ?? today}T12:00:00`);
++  const [month, setMonth] = useState({ y: start.getFullYear(), m: start.getMonth() });
++
++  // 2. the grid: blanks before the 1st (weeks start on Monday), then the days
++  const first = new Date(month.y, month.m, 1);
++  const blanks = (first.getDay() + 6) % 7;
++  const daysInMonth = new Date(month.y, month.m + 1, 0).getDate();
++  const cells: (string | null)[] = [
++    ...Array<null>(blanks).fill(null),
++    ...Array.from({ length: daysInMonth }, (_, i) => toDateString(new Date(month.y, month.m, i + 1))),
++  ];
++
++  const shift = (by: number) => {
++    const d = new Date(month.y, month.m + by, 1);
++    setMonth({ y: d.getFullYear(), m: d.getMonth() });
++  };
++  // don't page back past the month of `min`
++  const minMonth = new Date(`${min}T12:00:00`);
++  const canGoBack = month.y * 12 + month.m > minMonth.getFullYear() * 12 + minMonth.getMonth();
++  const title = first.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
++
++  return (
++    <View style={[styles.wrap, { backgroundColor: theme.backgroundElement }]}>
++      {/* 3. ‹ December 2026 › */}
++      <View style={styles.head}>
++        <Pressable
++          onPress={() => shift(-1)}
++          disabled={!canGoBack}
++          hitSlop={10}
++          accessibilityLabel="Previous month"
++          style={!canGoBack && styles.faded}>
++          <SymbolView name="chevron.left" size={16} tintColor={theme.accent} />
++        </Pressable>
++        <ThemedText type="smallBold" style={styles.rounded}>
++          {title}
++        </ThemedText>
++        <Pressable onPress={() => shift(1)} hitSlop={10} accessibilityLabel="Next month">
++          <SymbolView name="chevron.right" size={16} tintColor={theme.accent} />
++        </Pressable>
++      </View>
++
++      {/* 4. M T W T F S S */}
++      <View style={styles.row}>
++        {WEEKDAYS.map((d, i) => (
++          <ThemedText key={i} type="small" themeColor="textSecondary" style={styles.weekday}>
++            {d}
++          </ThemedText>
++        ))}
++      </View>
++
++      {/* 5. the days */}
++      <View style={styles.grid}>
++        {cells.map((day, i) => {
++          if (!day) return <View key={`b${i}`} style={styles.cell} />;
++          const off = day < min || (!!max && day > max);
++          const picked = day === value;
++          return (
++            <View key={day} style={styles.cell}>
++              <Pressable
++                onPress={() => onChange(day)}
++                disabled={off}
++                accessibilityLabel={new Date(`${day}T12:00:00`).toDateString()}
++                style={[
++                  styles.day,
++                  picked && { backgroundColor: theme.accent },
++                  day === today && !picked && { borderWidth: 1.5, borderColor: theme.accent },
++                  off && styles.faded,
++                ]}>
++                <ThemedText
++                  type="small"
++                  style={[styles.dayText, { color: picked ? '#fff' : theme.text }]}>
++                  {Number(day.slice(8))}
++                </ThemedText>
++              </Pressable>
++            </View>
++          );
++        })}
++      </View>
++    </View>
++  );
++}
++
++const styles = StyleSheet.create({
++  wrap: { borderRadius: 20, padding: Spacing.three, gap: Spacing.two },
++  head: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
++  rounded: { fontFamily: Fonts.rounded },
++  row: { flexDirection: 'row' },
++  weekday: { width: `${100 / 7}%`, textAlign: 'center' },
++  grid: { flexDirection: 'row', flexWrap: 'wrap' },
++  cell: { width: `${100 / 7}%`, alignItems: 'center', paddingVertical: 2 },
++  day: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
++  dayText: { fontWeight: 600, fontFamily: Fonts.rounded },
++  faded: { opacity: 0.3 },
++});
+diff --git a/src/hooks/use-chores.ts b/src/hooks/use-chores.ts
+index 700539b..9636753 100644
+--- a/src/hooks/use-chores.ts
++++ b/src/hooks/use-chores.ts
+@@ -4,8 +4,10 @@
+   urgent first, soonest due first). Also gives the screen functions to add,
+   edit, complete/un-complete and delete a chore, plus the list of roommates for
+   the "who does it?" picker. A repeating chore puts its next one on the list
+-  by itself when it's done (the database does that, see partZ4.sql). It also listens for live changes, so when a
+-  roommate adds or completes a chore it shows up on your phone right away.
++  by itself when it's done (the database does that, see partZ5.sql), and
++  chores can be moved to another day or nudged (a kind line in the chat).
++  It also listens for live changes, so when a roommate adds or completes
++  a chore it shows up on your phone right away.
+   Finished chores drop off the list after 7 days, and only the person who
+   finished a chore can undo it. The database rules make sure you only ever
+   see and change chores from your own household.
+@@ -16,6 +18,7 @@ import { Alert } from 'react-native';
+ import { useHousehold } from '@/hooks/use-household';
+ import { daysFromToday } from '@/lib/dates';
+ import { useSession } from '@/hooks/use-session';
++import { type RepeatUnit } from '@/lib/repeat';
+ import { supabase } from '@/lib/supabase';
+ 
+ export type Urgency = 'low' | 'normal' | 'urgent';
+@@ -32,7 +35,10 @@ export type Chore = {
+   done_by: string | null;
+   created_by?: string; // who added it (for the chore's history)
+   created_at?: string;
+-  repeat_days: number | null; // 1, 2, 7 or 14 = comes back by itself after it's done
++  repeat_every: number | null; // repeats every N units (empty = once)
++  repeat_unit: RepeatUnit;
++  take_turns: boolean; // repeating: the next one goes to the next roommate
++  nudged_at: string | null;
+ };
+ 
+ export type NewChore = {
+@@ -42,10 +48,21 @@ export type NewChore = {
+   urgency: Urgency;
+   due_date: string | null;
+   points: number;
+-  repeat_days?: number | null;
++  repeat_every?: number | null;
++  repeat_unit?: RepeatUnit;
++  take_turns?: boolean;
+ };
+ 
+-export type Roommate = { user_id: string; display_name: string };
++export type Roommate = {
++  user_id: string;
++  display_name: string;
++  away_until: string | null; // "2026-12-13" = away until then (Away mode)
++  joined_at: string;
++};
++
++// is this roommate away today?
++export const isAway = (r: Roommate | undefined) =>
++  !!r?.away_until && r.away_until >= daysFromToday(0);
+ 
+ const DAY = 24 * 60 * 60 * 1000; // one day in milliseconds
+ 
+@@ -81,7 +98,7 @@ export function useChores() {
+       supabase
+         .from('chores')
+         .select(
+-          'id, title, description, assigned_to, urgency, due_date, points, done_at, done_by, created_by, created_at, repeat_days',
++          'id, title, description, assigned_to, urgency, due_date, points, done_at, done_by, created_by, created_at, repeat_every, repeat_unit, take_turns, nudged_at',
+         )
+         .eq('household_id', householdId)
+         // not done, or done in the last 7 days (older ones just stop showing)
+@@ -146,7 +163,7 @@ export function useChores() {
+     );
+     const { error } = await supabase.from('chores').update(changes).eq('id', chore.id);
+     // repeating chore: the database just put the next one on the list
+-    if (!error && chore.repeat_days) reload();
++    if (!error && chore.repeat_every) reload();
+     if (error) {
+       reload(); // didn't save, so put the screen back how it really is
+       // undoing it while the same chore is already back on the list: that open
+@@ -158,11 +175,37 @@ export function useChores() {
+     }
+   }
+ 
++  // 3b. not today: push it to tomorrow (or any day)
++  async function moveTo(chore: Chore, day: string) {
++    setChores((list) => sortChores(list.map((c) => (c.id === chore.id ? { ...c, due_date: day } : c))));
++    const { error } = await supabase.from('chores').update({ due_date: day }).eq('id', chore.id);
++    if (error) reload();
++    return error;
++  }
++
++  // 3c. a kind reminder in the chat, once a day per chore (the database checks)
++  async function nudge(chore: Chore, line: string) {
++    const { error } = await supabase.rpc('nudge_chore', { chore: chore.id, line });
++    if (!error) reload();
++    return error;
++  }
++
+   // 4. delete
+   async function deleteChore(id: string) {
+     setChores((list) => list.filter((c) => c.id !== id));
+     await supabase.from('chores').delete().eq('id', id);
+   }
+ 
+-  return { chores, roommates, loading, reload, addChore, updateChore, toggleDone, deleteChore };
++  return {
++    chores,
++    roommates,
++    loading,
++    reload,
++    addChore,
++    updateChore,
++    toggleDone,
++    moveTo,
++    nudge,
++    deleteChore,
++  };
+ }
+diff --git a/src/hooks/use-household.ts b/src/hooks/use-household.ts
+index b993617..53508d5 100644
+--- a/src/hooks/use-household.ts
++++ b/src/hooks/use-household.ts
+@@ -4,8 +4,9 @@
+   - HouseholdContext passes the answer down to all screens ("context" =
+     a value every screen inside can read, without passing props by hand).
+   - useHousehold() is what screens call to read it: { household, loading, refresh }.
+-    household = { id, name, invite_code, take_turns, role }, or null if you
+-    haven't joined one yet. role = MY role there: owner, admin or member.
++    household = { id, name, invite_code, take_turns, role, away_until }, or
++    null if you haven't joined one yet. role = MY role there: owner, admin or
++    member. away_until = my Away mode (null = home).
+     refresh() = ask again (after you create, join or leave a household).
+   Security: the database only lets you see households you are a member of,
+   so "give me households" automatically means "give me MY household".
+@@ -21,6 +22,7 @@ export type Household = {
+   invite_code: string;
+   take_turns: boolean; // "take turns buying" on the shopping list
+   role: Role; // my role in this house
++  away_until: string | null; // Away mode: I'm away until this day ("2026-12-13")
+ };
+ 
+ export function useHouseholdLoader(userId: string | undefined) {
+@@ -38,9 +40,18 @@ export function useHouseholdLoader(userId: string | undefined) {
+         .order('created_at')
+         .limit(1)
+         .maybeSingle(),
+-      supabase.from('household_members').select('role').eq('user_id', userId).limit(1).maybeSingle(),
++      supabase
++        .from('household_members')
++        .select('role, away_until')
++        .eq('user_id', userId)
++        .limit(1)
++        .maybeSingle(),
+     ]);
+-    setHousehold(house.data ? { ...house.data, role: me.data?.role ?? 'member' } : null);
++    setHousehold(
++      house.data
++        ? { ...house.data, role: me.data?.role ?? 'member', away_until: me.data?.away_until ?? null }
++        : null,
++    );
+     setCheckedFor(userId);
+   }, [userId]);
+ 
+diff --git a/src/hooks/use-shopping.ts b/src/hooks/use-shopping.ts
+index ec21047..9a01369 100644
+--- a/src/hooks/use-shopping.ts
++++ b/src/hooks/use-shopping.ts
+@@ -21,6 +21,7 @@ export type ShoppingItem = {
+   bought_at: string | null;
+   bought_by: string | null;
+   created_at: string;
++  note: string; // "2x", "oat" (empty = none)
+ };
+ 
+ const DAY = 24 * 60 * 60 * 1000; // one day in milliseconds
+@@ -49,7 +50,7 @@ export function useShopping() {
+     const [itemsRes, purchasesRes] = await Promise.all([
+       supabase
+         .from('shopping_items')
+-        .select('id, name, bought_at, bought_by, created_at')
++        .select('id, name, bought_at, bought_by, created_at, note')
+         .eq('household_id', householdId)
+         // still needed, or bought in the last 7 days (for "Recently bought")
+         .or(`bought_at.is.null,bought_at.gt.${new Date(Date.now() - 7 * DAY).toISOString()}`),
+@@ -116,6 +117,13 @@ export function useShopping() {
+     if (error) reload(); // didn't save, so put the screen back how it really is
+   }
+ 
++  // 3b. a short note under the item ("2x", "oat")
++  async function setNote(item: ShoppingItem, note: string) {
++    setItems((list) => list.map((i) => (i.id === item.id ? { ...i, note } : i)));
++    const { error } = await supabase.from('shopping_items').update({ note }).eq('id', item.id);
++    if (error) reload();
++  }
++
+   // 4. remove one item
+   async function removeItem(id: string) {
+     setItems((list) => list.filter((i) => i.id !== id));
+@@ -129,6 +137,7 @@ export function useShopping() {
+     reload,
+     addItem,
+     toggleBought,
++    setNote,
+     removeItem,
+   };
+ }
+diff --git a/src/lib/nudges.ts b/src/lib/nudges.ts
+new file mode 100644
+index 0000000..5d89714
+--- /dev/null
++++ b/src/lib/nudges.ts
+@@ -0,0 +1,15 @@
++/*
++  Nudges: kind, pre-written reminders for an overdue chore, so nobody has
++  to be the bad guy. One is picked at random and posted in the chat as you.
++*/
++const LINES = [
++  'Hey {name}! {chore} is waiting whenever you get a sec 🙂',
++  'Friendly reminder, {name}: {chore} is still on the list 🧡',
++  '{name}, no rush, but {chore} could use some love today ✨',
++  'Psst {name}, {chore} is up when you have a moment 🙌',
++];
++
++export function nudgeLine(name: string, chore: string) {
++  const line = LINES[Math.floor(Math.random() * LINES.length)];
++  return line.replace('{name}', name).replace('{chore}', chore);
++}
+diff --git a/src/lib/repeat.ts b/src/lib/repeat.ts
+new file mode 100644
+index 0000000..be65e43
+--- /dev/null
++++ b/src/lib/repeat.ts
+@@ -0,0 +1,40 @@
++/*
++  Repeating chores: "every 3 days", "every 2 weeks", "monthly".
++  - repeatLabel(): the words for a row ("Daily", "Every 3 days").
++  - nextDue(): when the next one is due, same rule as the database
++    (partZ5.sql): done early counts from the due day, done late from today.
++*/
++import { daysFromToday, toDateString } from '@/lib/dates';
++
++export type RepeatUnit = 'day' | 'week' | 'month';
++export type Repeat = { every: number; unit: RepeatUnit };
++
++// 1. the quick picks in the chore sheet (Custom... opens the stepper)
++export const repeatPresets: { label: string; repeat: Repeat | null }[] = [
++  { label: 'Never', repeat: null },
++  { label: 'Daily', repeat: { every: 1, unit: 'day' } },
++  { label: 'Weekly', repeat: { every: 1, unit: 'week' } },
++  { label: 'Every 2 weeks', repeat: { every: 2, unit: 'week' } },
++  { label: 'Monthly', repeat: { every: 1, unit: 'month' } },
++];
++
++export const sameRepeat = (a: Repeat | null, b: Repeat | null) =>
++  a === b || (!!a && !!b && a.every === b.every && a.unit === b.unit);
++
++// 2. "Daily", "Weekly", "Every 3 days", "Every 2 months"
++export function repeatLabel(r: Repeat) {
++  const preset = repeatPresets.find((p) => sameRepeat(p.repeat, r));
++  if (preset) return preset.label;
++  return `Every ${r.every} ${r.unit}${r.every === 1 ? '' : 's'}`;
++}
++
++// 3. the next due day ("2026-12-10")
++export function nextDue(r: Repeat, dueDate: string | null) {
++  const today = daysFromToday(0);
++  const from = dueDate && dueDate > today ? dueDate : today;
++  const d = new Date(`${from}T12:00:00`);
++  if (r.unit === 'day') d.setDate(d.getDate() + r.every);
++  if (r.unit === 'week') d.setDate(d.getDate() + 7 * r.every);
++  if (r.unit === 'month') d.setMonth(d.getMonth() + r.every);
++  return toDateString(d);
++}
+diff --git a/supabase/schema.sql b/supabase/schema.sql
+index b488a86..548bcb1 100644
+--- a/supabase/schema.sql
++++ b/supabase/schema.sql
+@@ -1578,3 +1578,173 @@ $$;
+ create trigger chores_undo_next
+   before update of done_at on public.chores
+   for each row execute function public.chores_undo_next();
++
++-- ============================================================
++-- HOUSEMOOD DATABASE, PART Z5: chores, round 2
++-- ============================================================
++-- 1. repeat any way you like: every N days, weeks or months
++-- 2. take turns: a repeating chore goes to the next roommate each time
++-- 3. away mode: "I'm away until Sunday" (skipped for turns + suggestions)
++-- 4. a friendly nudge for an overdue chore (once a day per chore)
++-- 5. a short note on shopping items ("2x", "oat")
++
++-- 1. every N days / weeks / months
++alter table public.chores rename column repeat_days to repeat_every;
++alter table public.chores drop constraint if exists chores_repeat_days_check;
++alter table public.chores
++  add column repeat_unit text not null default 'day' check (repeat_unit in ('day', 'week', 'month')),
++  add column take_turns boolean not null default false,
++  add column nudged_at timestamptz,
++  add constraint chores_repeat_every_check check (repeat_every between 1 and 99);
++
++-- old weekly ones become "every 1 week", old 2-weekly "every 2 weeks"
++update public.chores set repeat_every = repeat_every / 7, repeat_unit = 'week'
++where repeat_every in (7, 14);
++
++-- 3. away mode lives on your membership (empty = home)
++alter table public.household_members add column away_until date;
++
++-- the roommates list now says who's away, and when they joined (turn order)
++drop function if exists public.household_roommates();
++create function public.household_roommates()
++returns table (user_id uuid, display_name text, away_until date, joined_at timestamptz)
++language sql
++security definer set search_path = ''
++stable
++as $$
++  select m.user_id, p.display_name, m.away_until, m.joined_at
++  from public.household_members m
++  join public.profiles p on p.id = m.user_id
++  where m.household_id in (
++    select household_id from public.household_members where user_id = auth.uid()
++  )
++  order by p.display_name;
++$$;
++
++-- go away (a date) or come back (null). Releasing hands my open chores
++-- that are due while I'm gone to "anyone", so nothing waits on me.
++create or replace function public.set_away(until date, release boolean default true)
++returns void
++language plpgsql
++security definer set search_path = public
++as $$
++declare
++  hid uuid;
++begin
++  select household_id into hid from household_members where user_id = auth.uid() limit 1;
++  if hid is null then raise exception 'not in a house'; end if;
++  if until is not null and (until < current_date or until > current_date + 90) then
++    raise exception 'pick a date in the next 3 months';
++  end if;
++
++  update household_members set away_until = until
++  where household_id = hid and user_id = auth.uid();
++
++  if until is not null and release then
++    update chores set assigned_to = null
++    where household_id = hid and assigned_to = auth.uid() and done_at is null
++      and (due_date is null or due_date <= until);
++  end if;
++end;
++$$;
++
++-- is this person home on that day?
++create or replace function public.is_home(hid uuid, uid uuid, on_day date)
++returns boolean
++language sql
++security definer set search_path = public
++stable
++as $$
++  select exists (
++    select 1 from household_members
++    where household_id = hid and user_id = uid
++      and (away_until is null or away_until < on_day)
++  );
++$$;
++
++-- 2. marked done -> the next one, N days/weeks/months later,
++--    for the same person, or (taking turns) the next roommate who's home
++create or replace function public.chores_make_next()
++returns trigger
++language plpgsql
++security definer set search_path = public
++as $$
++declare
++  done_day date := coalesce(new.done_on, (new.done_at at time zone 'utc')::date);
++  next_due date;
++  next_person uuid;
++  last_person uuid := coalesce(new.done_by, new.assigned_to);
++begin
++  if new.repeat_every is null or old.done_at is not null or new.done_at is null then
++    return new;
++  end if;
++
++  -- done early: count from the day it was due; done late: count from today
++  next_due := (greatest(coalesce(new.due_date, done_day), done_day)
++    + make_interval(
++        days   => case when new.repeat_unit = 'day'   then new.repeat_every else 0 end,
++        weeks  => case when new.repeat_unit = 'week'  then new.repeat_every else 0 end,
++        months => case when new.repeat_unit = 'month' then new.repeat_every else 0 end
++      ))::date;
++
++  if new.take_turns then
++    -- everyone home on the next due day, in the order they joined;
++    -- the one after whoever did it this time (wraps around to the start)
++    select m.user_id into next_person
++    from household_members m
++    where m.household_id = new.household_id
++      and (m.away_until is null or m.away_until < next_due)
++    order by
++      (m.joined_at <= coalesce((select joined_at from household_members
++         where household_id = new.household_id and user_id = last_person), now())) ,
++      m.joined_at
++    limit 1;
++  elsif new.assigned_to is not null
++    and public.is_home(new.household_id, new.assigned_to, next_due) then
++    next_person := new.assigned_to;
++  end if;
++
++  insert into public.chores
++    (household_id, title, description, assigned_to, urgency, due_date, points,
++     repeat_every, repeat_unit, take_turns, repeat_of, created_by)
++  values (
++    new.household_id, new.title, new.description, next_person, new.urgency, next_due,
++    new.points, new.repeat_every, new.repeat_unit, new.take_turns, new.id, new.created_by
++  )
++  on conflict do nothing;  -- already back on the list (someone added it by hand)
++  return new;
++end;
++$$;
++
++-- 4. nudge: posts a kind line in the chat from you, once a day per chore
++create or replace function public.nudge_chore(chore uuid, line text)
++returns void
++language plpgsql
++security definer set search_path = public
++as $$
++declare
++  c chores%rowtype;
++begin
++  select * into c from chores where id = chore;
++  if c.id is null or not is_household_member(c.household_id) then
++    raise exception 'not found';
++  end if;
++  if c.done_at is not null then raise exception 'already done'; end if;
++  if c.assigned_to is null or c.assigned_to = auth.uid() then
++    raise exception 'nobody to nudge';
++  end if;
++  if c.nudged_at > now() - interval '1 day' then
++    raise exception 'nudged already today';
++  end if;
++  if char_length(trim(line)) not between 1 and 200 then raise exception 'too long'; end if;
++
++  update chores set nudged_at = now() where id = chore;
++  -- an ordinary chat message from you, so they can reply to it
++  insert into messages (household_id, user_id, body)
++  values (c.household_id, auth.uid(), trim(line));
++end;
++$$;
++
++-- 5. a short note on a shopping item
++alter table public.shopping_items
++  add column note text not null default '' check (char_length(note) <= 40);
+-- 
+2.43.0
+

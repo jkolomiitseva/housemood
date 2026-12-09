@@ -1,8 +1,9 @@
 /*
   House vibes: the card at the top of Today.
   A row of everyone in the house (you first): their initials in a circle,
-  with their vibe emoji as a little badge and its label under their name. Tap a roommate to see their vibe
-  and note underneath. Tap yourself to change your vibe. If you haven't set
+  with their vibe emoji as a little badge and its label under their name.
+  Anyone in Away mode moves to the end, grayed out, with ✈️ and "Away until
+  Sat". Tap a roommate to see their vibe and note underneath. Tap yourself to change your vibe. If you haven't set
   one this week, the card asks you to first.
 */
 import { useState } from 'react';
@@ -10,7 +11,7 @@ import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 
 import { ThemedText } from '@/components/ui/themed-text';
 import { Spacing } from '@/constants/theme';
-import type { Roommate } from '@/hooks/use-chores';
+import { awayText, isAway, type Roommate } from '@/hooks/use-chores';
 import { useTheme } from '@/hooks/use-theme';
 import type { Vibe } from '@/hooks/use-vibes';
 import { timeAgo } from '@/lib/dates';
@@ -39,9 +40,11 @@ export function HouseVibes({ roommates, vibes, myId, onEditMine }: Props) {
   const theme = useTheme();
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  // 1. me first, then everyone else
-  const people = [...roommates].sort((a, b) =>
-    a.user_id === myId ? -1 : b.user_id === myId ? 1 : 0,
+  // 1. me first, then everyone home, then whoever's away (grayed out at the end)
+  const people = [...roommates].sort(
+    (a, b) =>
+      Number(isAway(a)) - Number(isAway(b)) ||
+      (a.user_id === myId ? -1 : b.user_id === myId ? 1 : 0),
   );
   const vibeOf = (userId: string) => vibes.find((v) => v.user_id === userId) ?? null;
   const myVibe = myId ? vibeOf(myId) : null;
@@ -53,22 +56,23 @@ export function HouseVibes({ roommates, vibes, myId, onEditMine }: Props) {
     const isMe = person.user_id === myId;
     const vibe = vibeOf(person.user_id);
     const isSelected = person.user_id === selectedId;
+    const away = isAway(person);
     return (
       <Pressable
         key={person.user_id}
         onPress={() => (isMe ? onEditMine() : setSelectedId(isSelected ? null : person.user_id))}
-        style={styles.person}>
+        style={[styles.person, away && styles.away]}>
         <View
           style={[
             styles.avatar,
             {
-              backgroundColor: vibe ? theme.accent : theme.backgroundSelected,
+              backgroundColor: vibe && !away ? theme.accent : theme.backgroundSelected,
               borderColor: isSelected ? theme.text : 'transparent',
             },
           ]}>
           <ThemedText style={styles.initials}>{initialsOf(person.display_name)}</ThemedText>
           <View style={[styles.badge, { backgroundColor: theme.background }]}>
-            <ThemedText style={styles.badgeEmoji}>{vibe ? vibe.emoji : '💤'}</ThemedText>
+            <ThemedText style={styles.badgeEmoji}>{away ? '✈️' : vibe ? vibe.emoji : '💤'}</ThemedText>
           </View>
         </View>
         <ThemedText type="small" numberOfLines={1} style={styles.name}>
@@ -76,7 +80,7 @@ export function HouseVibes({ roommates, vibes, myId, onEditMine }: Props) {
         </ThemedText>
         {/* the label too, so nobody has to guess what an emoji means */}
         <ThemedText type="small" themeColor="textSecondary" numberOfLines={1} style={styles.label}>
-          {vibe ? vibe.label : 'No vibe yet'}
+          {away ? awayText(person.away_until!) : vibe ? vibe.label : 'No vibe yet'}
         </ThemedText>
       </Pressable>
     );
@@ -118,7 +122,16 @@ export function HouseVibes({ roommates, vibes, myId, onEditMine }: Props) {
       {/* the roommate you tapped */}
       {selected && (
         <View style={[styles.detail, { backgroundColor: theme.background }]}>
-          {selectedVibe ? (
+          {isAway(selected) ? (
+            <>
+              <ThemedText type="smallBold">
+                ✈️ {selected.display_name.split(' ')[0]} is {awayText(selected.away_until!, true).replace('Away ', 'away ')}
+              </ThemedText>
+              <ThemedText type="small" themeColor="textSecondary">
+                Turns and suggestions skip them until they're back.
+              </ThemedText>
+            </>
+          ) : selectedVibe ? (
             <>
               <ThemedText type="smallBold">
                 {selected.display_name.split(' ')[0]} is {selectedVibe.emoji} {selectedVibe.label}
@@ -148,6 +161,7 @@ const styles = StyleSheet.create({
   promptText: { color: '#fff', opacity: 0.9 },
   row: { gap: Spacing.three },
   person: { alignItems: 'center', width: 80, gap: 2 },
+  away: { opacity: 0.45 },
   avatar: {
     width: 56,
     height: 56,

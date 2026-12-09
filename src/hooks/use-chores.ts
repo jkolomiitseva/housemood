@@ -5,7 +5,7 @@
   edit, complete/un-complete and delete a chore, plus the list of roommates for
   the "who does it?" picker. A repeating chore puts its next one on the list
   by itself when it's done (the database does that, see partZ5.sql), and
-  chores can be moved to another day or nudged (a kind line in the chat).
+  chores can be nudged (a kind line in the chat).
   It also listens for live changes, so when a roommate adds or completes
   a chore it shows up on your phone right away.
   Finished chores drop off the list after 7 days, and only the person who
@@ -63,6 +63,18 @@ export type Roommate = {
 // is this roommate away today?
 export const isAway = (r: Roommate | undefined) =>
   !!r?.away_until && r.away_until >= daysFromToday(0);
+
+// "Away until Sat" (short) or "Away until Sat, Dec 26" (long)
+export function awayText(day: string, long = false) {
+  const d = new Date(`${day}T12:00:00`);
+  if (day === daysFromToday(0)) return 'Away today';
+  if (day === daysFromToday(1)) return 'Away until tomorrow';
+  return `Away until ${d.toLocaleDateString(undefined, long ? { weekday: 'short', month: 'short', day: 'numeric' } : { weekday: 'short' })}`;
+}
+
+// home people first, away people last (keeps everyone's own order otherwise)
+export const homeFirst = <T extends Roommate>(list: T[]) =>
+  [...list].sort((a, b) => Number(isAway(a)) - Number(isAway(b)));
 
 const DAY = 24 * 60 * 60 * 1000; // one day in milliseconds
 
@@ -175,14 +187,6 @@ export function useChores() {
     }
   }
 
-  // 3b. not today: push it to tomorrow (or any day)
-  async function moveTo(chore: Chore, day: string) {
-    setChores((list) => sortChores(list.map((c) => (c.id === chore.id ? { ...c, due_date: day } : c))));
-    const { error } = await supabase.from('chores').update({ due_date: day }).eq('id', chore.id);
-    if (error) reload();
-    return error;
-  }
-
   // 3c. a kind reminder in the chat, once a day per chore (the database checks)
   async function nudge(chore: Chore, line: string) {
     const { error } = await supabase.rpc('nudge_chore', { chore: chore.id, line });
@@ -204,7 +208,6 @@ export function useChores() {
     addChore,
     updateChore,
     toggleDone,
-    moveTo,
     nudge,
     deleteChore,
   };

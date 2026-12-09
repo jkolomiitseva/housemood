@@ -1,18 +1,20 @@
 /*
   Tasks tab: the household's chores and shopping list.
   A "Chores | Shopping" switch at the top picks which one you see.
-  Chores: to-do first (urgent and soonest due on top), then "Done this week":
+  Chores: a "Everyone | Mine" pill on top (Mine = just yours). To-do chores
+  sit under Overdue / Today / This week / Coming up / Anytime headers (urgent first inside
+  each), then "Done this week":
   ONE row per chore ("Dishes · done 3× · last by Meow 2h ago"), newest first,
   latest 3 until "Show all". Tap a done row: Needs doing again (anyone, puts
   a fresh copy on the list, the done one keeps its points in history),
   See history, or Undo (only whoever did it, for a wrong tap).
   Repeating chores say "↻ Daily" and come back by themselves once done.
-  Swipe a to-do chore right = done; swipe left shows Nudge (someone else's
-  overdue chore), Tomorrow and Delete, like Mail.
+  Tap the circle (or swipe right) = done. Someone else's chore asks first,
+  so nothing gets ticked off by accident. Tap the row itself to open it.
+  Swipe left shows Nudge (someone else's chore due today or late) and Delete.
   Every delete shows "Deleted Dishes · Undo" for 4 seconds before it's really gone.
-  Tap a chore anywhere to mark it done (tap again to undo; only the person
-  who finished it can), the pencil to edit it, long-press for Edit/Delete,
-  pull down to refresh, and + to add a new one. Shopping is its own component.
+  Long-press for Edit / Nudge / Delete, pull down to refresh, + to add one.
+  Shopping is its own component.
   Roommates' changes show up live on both.
 */
 import * as Haptics from 'expo-haptics';
@@ -46,6 +48,7 @@ type DoneGroup = { key: string; latest: Chore; count: number };
 type ListItem =
   | { kind: 'chore'; chore: Chore }
   | { kind: 'doneGroup'; group: DoneGroup }
+  | { kind: 'section'; title: string; count: number; late: boolean }
   | { kind: 'doneHeader'; count: number }
   | { kind: 'showAll'; hidden: number };
 
@@ -61,7 +64,6 @@ export default function TasksScreen() {
     addChore,
     updateChore,
     toggleDone,
-    moveTo,
     nudge,
     deleteChore,
   } = useChores();
@@ -72,10 +74,12 @@ export default function TasksScreen() {
   const [tab, setTab] = useState<'chores' | 'shopping'>('chores');
   const [showDone, setShowDone] = useState(true);
   const [allDone, setAllDone] = useState(false);
+  const [mineOnly, setMineOnly] = useState(false); // the Everyone | Mine pill
   const { session } = useSession();
   const myId = session?.user.id;
   const [menu, setMenu] = useState<SheetSpec | null>(null);
   const [toast, setToast] = useState<ToastSpec | null>(null);
+  const [ticked, setTicked] = useState<string[]>([]); // circles mid-"pop", before the row leaves
   // deleting waits 4 seconds (row hidden) so Undo can bring it back
   const trash = useUndoDelete(deleteChore);
   function removeChore(chore: Chore) {
@@ -107,15 +111,12 @@ export default function TasksScreen() {
     setRefreshing(false);
   }
 
-  // 3. long-press -> our own sheet: Edit, Tomorrow, Nudge, Delete
+  // 3. long-press -> our own sheet: Edit, Nudge, Delete
   function openMenu(chore: Chore) {
     setMenu({
       title: chore.title,
       options: [
         { label: 'Edit', icon: 'pencil', run: () => setSheet(chore) },
-        ...(chore.due_date !== daysFromToday(1)
-          ? [{ label: 'Move to tomorrow', icon: 'arrow.right.circle' as const, run: () => moveToTomorrow(chore) }]
-          : []),
         ...(canNudge(chore)
           ? [{ label: `Nudge ${nameOf(chore.assigned_to)}`, icon: 'hand.wave' as const, run: () => sendNudge(chore) }]
           : []),
@@ -129,22 +130,13 @@ export default function TasksScreen() {
     });
   }
 
-  // 3b. not today: due tomorrow instead (a toast says so)
-  async function moveToTomorrow(chore: Chore) {
-    const error = await moveTo(chore, daysFromToday(1));
-    setToast({
-      text: error ? "Couldn't move it. Try again?" : `${chore.title} moved to tomorrow`,
-      key: Date.now(),
-    });
-  }
-
-  // 3c. nudge: someone else's chore that's overdue, once a day
+  // 3b. nudge: someone else's chore that's due today or late, once a day
   const canNudge = (c: Chore) =>
     !c.done_at &&
     !!c.assigned_to &&
     c.assigned_to !== myId &&
     !!c.due_date &&
-    isOverdue(c.due_date) &&
+    c.due_date <= daysFromToday(0) &&
     (!c.nudged_at || Date.now() - new Date(c.nudged_at).getTime() > 24 * 60 * 60 * 1000);
 
   async function sendNudge(chore: Chore) {
@@ -156,7 +148,19 @@ export default function TasksScreen() {
     });
   }
 
-  // 4. tap a chore = done (a little pill says it worked; points stay hidden)
+  // 4. someone else's chore? ask first (counts as done by you)
+  function confirmDone(chore: Chore) {
+    if (!chore.assigned_to || chore.assigned_to === myId) return tapChore(chore);
+    const name = nameOf(chore.assigned_to);
+    Haptics.selectionAsync();
+    setMenu({
+      title: `This is ${name}'s chore`,
+      message: `Mark ${chore.title} done anyway? It'll count as done by you.`,
+      options: [{ label: 'Yes, I did it', icon: 'checkmark.circle', run: () => tapChore(chore) }],
+    });
+  }
+
+  // 4b. mark it done: the circle fills green with a little pop, then the row goes (a little pill says it worked; points stay hidden)
   function tapChore(chore: Chore) {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); // a happy little buzz
     // repeating: say when it comes back (same rule as the database, partZ5.sql)
@@ -167,11 +171,23 @@ export default function TasksScreen() {
       );
       next = when === 'Tomorrow' ? ' Back tomorrow.' : ` Back ${when}.`;
     }
-    setToast({ text: `✓ ${chore.title} done. Nice!${next}`, key: Date.now() });
-    toggleDone(chore);
+    setTicked((t) => [...t, chore.id]);
+    setTimeout(() => {
+      setTicked((t) => t.filter((id) => id !== chore.id));
+      toggleDone(chore);
+      setToast({
+        text: `✓ ${chore.title} done. Nice!${next}`,
+        key: Date.now(),
+        // a wrong tap? Undo puts it straight back (and takes back a repeat's next copy)
+        action: {
+          label: 'Undo',
+          onPress: () => toggleDone({ ...chore, done_at: new Date().toISOString(), done_by: myId ?? null }),
+        },
+      });
+    }, 350);
   }
 
-  // 4b. tap a done chore: again / history / undo (undo only for whoever did it)
+  // 4c. tap a done chore: again / history / undo (undo only for whoever did it)
   function openDone(group: DoneGroup) {
     const c = group.latest;
     const alreadyOpen = todo.some((t) => t.title.trim().toLowerCase() === group.key);
@@ -222,9 +238,11 @@ export default function TasksScreen() {
   // 5. to-do first, then the folded "Done this week" part
   const visible = chores.filter((c) => !trash.hidden.includes(c.id));
   const todo = visible.filter((c) => !c.done_at);
+  // Mine: chores for me, and the ones I finished
+  const todoShown = mineOnly ? todo.filter((c) => c.assigned_to === myId) : todo;
   // newest finished first
   const done = visible
-    .filter((c) => c.done_at)
+    .filter((c) => c.done_at && (!mineOnly || c.done_by === myId))
     .sort((a, b) => (a.done_at! < b.done_at! ? 1 : -1));
   // one row per chore title, so "Dishes" done 4 times is one tidy row
   const groups: DoneGroup[] = [];
@@ -235,8 +253,25 @@ export default function TasksScreen() {
     else groups.push({ key, latest: c, count: 1 }); // first one seen = newest
   }
   const groupsShown = allDone ? groups : groups.slice(0, DONE_PREVIEW);
+  // to-do chores by when: Overdue, Today, This week, Coming up, Anytime (no date)
+  const today = daysFromToday(0);
+  const weekEnd = daysFromToday(7);
+  const buckets = [
+    { title: 'Overdue', late: true, test: (d: string | null) => !!d && d < today },
+    { title: 'Today', late: false, test: (d: string | null) => d === today },
+    { title: 'This week', late: false, test: (d: string | null) => !!d && d > today && d <= weekEnd },
+    { title: 'Coming up', late: false, test: (d: string | null) => !!d && d > weekEnd },
+    { title: 'Anytime', late: false, test: (d: string | null) => !d },
+  ];
   const items: ListItem[] = [
-    ...todo.map((c) => ({ kind: 'chore' as const, chore: c })),
+    ...buckets.flatMap((b) => {
+      const list = todoShown.filter((c) => b.test(c.due_date));
+      if (list.length === 0) return [];
+      return [
+        { kind: 'section' as const, title: b.title, count: list.length, late: b.late },
+        ...list.map((c) => ({ kind: 'chore' as const, chore: c })),
+      ];
+    }),
     ...(done.length > 0 ? [{ kind: 'doneHeader' as const, count: done.length }] : []),
     ...(showDone ? groupsShown.map((g) => ({ kind: 'doneGroup' as const, group: g })) : []),
     ...(showDone && groups.length > groupsShown.length
@@ -252,6 +287,20 @@ export default function TasksScreen() {
             Show all ({item.hidden} more)
           </ThemedText>
         </Pressable>
+      );
+    }
+    if (item.kind === 'section') {
+      return (
+        <View style={styles.section}>
+          <ThemedText
+            type="smallBold"
+            style={[styles.rounded, { color: item.late ? theme.danger : theme.textSecondary }]}>
+            {item.title.toUpperCase()}
+          </ThemedText>
+          <ThemedText type="small" themeColor="textSecondary" style={styles.rounded}>
+            {item.count}
+          </ThemedText>
+        </View>
       );
     }
     if (item.kind === 'doneHeader') {
@@ -321,31 +370,43 @@ export default function TasksScreen() {
           .filter(Boolean)
           .join(' · ');
 
-    // swipe right = done; swipe left shows [Nudge] [Tomorrow] [Delete] (like Mail)
+    // swipe right = done; swipe left shows [Nudge] [Delete] (like Mail)
     return (
       <SwipeRow
-        onDone={() => tapChore(item)}
+        onDone={() => confirmDone(item)}
         buttons={[
           ...(canNudge(item)
             ? [{ label: 'Nudge', icon: 'hand.wave' as const, color: theme.textSecondary, onPress: () => sendNudge(item) }]
             : []),
-          ...(item.due_date !== daysFromToday(1)
-            ? [{ label: 'Tomorrow', icon: 'arrow.right.circle' as const, color: theme.accent, onPress: () => moveToTomorrow(item) }]
-            : []),
           { label: 'Delete', icon: 'trash' as const, color: theme.danger, onPress: () => removeChore(item) },
         ]}>
       <Pressable
-        onPress={() => tapChore(item)}
+        onPress={() => setSheet(item)}
         onLongPress={() => openMenu(item)}
         style={({ pressed }) => [
           styles.row,
-          { backgroundColor: theme.backgroundElement, opacity: done ? 0.6 : pressed ? 0.75 : 1 },
+          // pressed = a slightly darker card (not see-through, so nothing behind peeks out)
+          { backgroundColor: pressed ? theme.backgroundSelected : theme.backgroundElement },
         ]}>
-        <SymbolView
-          name={done ? 'checkmark.circle.fill' : 'circle'}
-          size={28}
-          tintColor={done ? theme.success : theme.textSecondary}
-        />
+        {/* the circle is the only tap that ticks it off */}
+        <Pressable
+          onPress={() => confirmDone(item)}
+          hitSlop={12}
+          accessibilityRole="checkbox"
+          accessibilityLabel={`Mark ${item.title} done`}>
+          {({ pressed }) => {
+            const on = ticked.includes(item.id);
+            return (
+              <View style={on && styles.pop}>
+                <SymbolView
+                  name={on ? 'checkmark.circle.fill' : pressed ? 'checkmark.circle' : 'circle'}
+                  size={28}
+                  tintColor={on || pressed ? theme.success : theme.textSecondary}
+                />
+              </View>
+            );
+          }}
+        </Pressable>
 
         <View style={styles.rowText}>
           <ThemedText style={done ? styles.doneTitle : undefined}>{item.title}</ThemedText>
@@ -369,14 +430,7 @@ export default function TasksScreen() {
           </View>
         )}
 
-        {/* pencil: edit without marking it done (done chores: ⓘ to see their history) */}
-        <Pressable
-          onPress={() => setSheet(item)}
-          hitSlop={10}
-          accessibilityLabel={done ? `History of ${item.title}` : `Edit ${item.title}`}
-          style={[styles.edit, { backgroundColor: theme.backgroundSelected }]}>
-          <SymbolView name={done ? 'info' : 'pencil'} size={14} tintColor={theme.textSecondary} />
-        </Pressable>
+        <SymbolView name="chevron.right" size={13} tintColor={theme.textSecondary} />
       </Pressable>
       </SwipeRow>
     );
@@ -407,6 +461,30 @@ export default function TasksScreen() {
           onChange={setTab}
         />
 
+        {/* Everyone | Mine: a small pill, only on the chores side */}
+        {tab === 'chores' && (
+          <View style={[styles.filter, { backgroundColor: theme.backgroundElement }]}>
+            {(['Everyone', 'Mine'] as const).map((label) => {
+              const on = (label === 'Mine') === mineOnly;
+              return (
+                <Pressable
+                  key={label}
+                  onPress={() => {
+                    Haptics.selectionAsync();
+                    setMineOnly(label === 'Mine');
+                  }}
+                  style={[styles.filterPill, on && { backgroundColor: theme.accent }]}>
+                  <ThemedText
+                    type="smallBold"
+                    style={[styles.rounded, { color: on ? '#fff' : theme.textSecondary }]}>
+                    {label}
+                  </ThemedText>
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
+
         {tab === 'shopping' ? (
           <ShoppingList
             nameOf={nameOf}
@@ -416,14 +494,27 @@ export default function TasksScreen() {
           <FlatList
             data={items}
             keyExtractor={(i) =>
-              i.kind === 'chore' ? i.chore.id : i.kind === 'doneGroup' ? `done-${i.group.key}` : i.kind
+              i.kind === 'chore'
+                ? i.chore.id
+                : i.kind === 'doneGroup'
+                  ? `done-${i.group.key}`
+                  : i.kind === 'section'
+                    ? `section-${i.title}`
+                    : i.kind
             }
             renderItem={renderItem}
             contentContainerStyle={styles.list}
             refreshing={refreshing}
             onRefresh={handleRefresh}
             ListEmptyComponent={
-              loading ? undefined : (
+              loading ? undefined : mineOnly ? (
+                <View style={styles.empty}>
+                  <ThemedText type="smallBold">Nothing on your plate 🎉</ThemedText>
+                  <ThemedText themeColor="textSecondary" style={styles.emptyText}>
+                    No chores are set for you right now.
+                  </ThemedText>
+                </View>
+              ) : (
                 <View style={styles.empty}>
                   <ThemedText type="smallBold">No chores yet</ThemedText>
                   <ThemedText themeColor="textSecondary" style={styles.emptyText}>
@@ -461,6 +552,16 @@ export default function TasksScreen() {
 }
 
 const styles = StyleSheet.create({
+  section: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: Spacing.one,
+    paddingTop: Spacing.two,
+  },
+  filter: { flexDirection: 'row', alignSelf: 'flex-start', borderRadius: 999, padding: 3, marginBottom: Spacing.three },
+  filterPill: { paddingHorizontal: 14, paddingVertical: 6, borderRadius: 999 },
+  pop: { transform: [{ scale: 1.15 }] },
   container: { flex: 1 },
   safeArea: { flex: 1, paddingHorizontal: Spacing.four },
   header: {

@@ -13,7 +13,7 @@
   Fields: title (required), note, who (or anyone), urgency, effort, when
   (+ Custom opens a calendar), repeat (Daily, Weekly, Monthly, or Custom:
   every N days/weeks/months) and Take turns (next one goes to the next
-  roommate). Roommates who are away say "· away".
+  roommate). Roommates who are away say "· away" and sit at the end.
   Points are hidden here, so nobody picks Big just for points:
     points = size (Quick 1, Medium 2, Big 3) + 1 bonus if it's Urgent.
   We guess the effort from the title as you type (effort-guess.ts) until you
@@ -21,6 +21,7 @@
   week with ✨ (see fairness.ts).
   The parent screen does the actual saving/deleting.
 */
+import * as Haptics from 'expo-haptics';
 import { SymbolView, type SFSymbol } from 'expo-symbols';
 import { useEffect, useState } from 'react';
 import {
@@ -40,7 +41,7 @@ import { Chip } from '@/components/ui/chip';
 import { ThemedText } from '@/components/ui/themed-text';
 import { ThemedView } from '@/components/ui/themed-view';
 import { Fonts, Spacing } from '@/constants/theme';
-import { type Chore, isAway, type NewChore, type Roommate, type Urgency } from '@/hooks/use-chores';
+import { type Chore, homeFirst, isAway, type NewChore, type Roommate, type Urgency } from '@/hooks/use-chores';
 import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
@@ -374,7 +375,7 @@ export function ChoreSheet({
               selected={assignedTo === null}
               onPress={() => setAssignedTo(null)}
             />
-            {roommates.map((r) => (
+            {homeFirst(roommates).map((r) => (
               <Chip
                 key={r.user_id}
                 label={
@@ -466,15 +467,33 @@ export function ChoreSheet({
             />
           </View>
           {pickDay && (
-            <Calendar
-              value={dueDate}
-              // an old date stays pickable when editing an overdue chore
-              min={dueDate && dueDate < daysFromToday(0) ? dueDate : undefined}
-              onChange={(day) => {
-                setDueDate(day);
-                setPickDay(false);
-              }}
-            />
+            <View style={styles.calendarCard}>
+              <Calendar
+                value={dueDate}
+                // an old date stays pickable when editing an overdue chore
+                min={dueDate && dueDate < daysFromToday(0) ? dueDate : undefined}
+                onChange={(day) => {
+                  Haptics.selectionAsync();
+                  setDueDate(day); // stays open, so you can change your mind
+                }}
+              />
+              {/* picked day + Done to fold the calendar away */}
+              <View style={styles.calendarFooter}>
+                <ThemedText type="small" themeColor="textSecondary" style={styles.rounded}>
+                  {dueDate ? friendlyDue(dueDate) : 'Pick a day'}
+                </ThemedText>
+                <Pressable
+                  onPress={() => setPickDay(false)}
+                  style={({ pressed }) => [
+                    styles.calendarDone,
+                    { backgroundColor: theme.accent, opacity: pressed ? 0.7 : 1 },
+                  ]}>
+                  <ThemedText type="smallBold" style={[styles.rounded, { color: '#fff' }]}>
+                    Done
+                  </ThemedText>
+                </Pressable>
+              </View>
+            </View>
           )}
 
           <ThemedText type="smallBold" themeColor="textSecondary">
@@ -722,6 +741,9 @@ const styles = StyleSheet.create({
     borderRadius: 14,
   },
   pillText: { fontWeight: 600, fontFamily: Fonts.rounded, flexShrink: 1 },
+  calendarCard: { gap: Spacing.two },
+  calendarFooter: { paddingHorizontal: Spacing.one, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  calendarDone: { paddingHorizontal: 18, paddingVertical: 8, borderRadius: 999 },
   stepperCard: {
     flexDirection: 'row',
     flexWrap: 'wrap',

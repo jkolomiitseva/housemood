@@ -3,9 +3,11 @@
   - Swipe RIGHT -> green "Done" (or "Bought") behind it. Let go past the
     line and it happens, with a tiny tap (haptic).
   - Swipe LEFT  -> the row stops open and shows buttons, like Mail:
-    e.g. [Tomorrow] [Delete] for a chore, [Note] [Remove] for shopping.
+    e.g. [Nudge] [Delete] for a chore, [Note] [Remove] for shopping.
     Nothing happens until you tap one, so a quick swipe can't delete things.
     Tapping anywhere else (or swiping back) closes it.
+  The panels behind stay invisible until the row actually moves, so a plain
+  tap never shows a faint peek of them.
   Used by to-do chores and the shopping list.
 */
 import * as Haptics from 'expo-haptics';
@@ -30,6 +32,14 @@ type Props = {
 
 const DONE_WIDTH = 92;
 const BUTTON_WIDTH = 78;
+
+// 0. a panel behind the row: invisible until the row slides a few points
+function Behind({ translation, children, style }: { translation: SharedValue<number>; children: ReactNode; style?: object }) {
+  const shown = useAnimatedStyle(() => ({
+    opacity: interpolate(Math.abs(translation.value), [0, 6], [0, 1], 'clamp'),
+  }));
+  return <Animated.View style={[style, shown]}>{children}</Animated.View>;
+}
 
 // 1. the green "Done" panel on the left, growing in as you drag
 function DonePanel({ progress, color, label }: { progress: SharedValue<number>; color: string; label: string }) {
@@ -68,7 +78,11 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', buttons }: Prop
         onDone
           ? (progress, translation) => {
               moved.current = translation;
-              return <DonePanel progress={progress} color={theme.success} label={doneLabel} />;
+              return (
+                <Behind translation={translation} style={styles.fill}>
+                  <DonePanel progress={progress} color={theme.success} label={doneLabel} />
+                </Behind>
+              );
             }
           : undefined
       }
@@ -77,7 +91,7 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', buttons }: Prop
           ? (_progress, translation) => {
               moved.current = translation;
               return (
-                <View style={styles.buttons}>
+                <Behind translation={translation} style={styles.buttons}>
                   {buttons.map((b) => (
                     <Pressable
                       key={b.label}
@@ -98,7 +112,7 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', buttons }: Prop
                       </ThemedText>
                     </Pressable>
                   ))}
-                </View>
+                </Behind>
               );
             }
           : undefined
@@ -120,7 +134,8 @@ const styles = StyleSheet.create({
   container: { borderRadius: 16, overflow: 'hidden' },
   done: { width: DONE_WIDTH, justifyContent: 'center', alignItems: 'flex-start', paddingLeft: 22 },
   inner: { alignItems: 'center', gap: 2 },
-  buttons: { flexDirection: 'row' },
+  fill: { flexDirection: 'row', alignSelf: 'stretch', height: '100%' }, // full row height
+  buttons: { flexDirection: 'row', alignSelf: 'stretch', height: '100%' },
   button: { width: BUTTON_WIDTH, alignItems: 'center', justifyContent: 'center', gap: 2 },
   label: { color: '#fff', fontWeight: 700, fontFamily: Fonts.rounded, fontSize: 12 },
   pressed: { opacity: 0.75 },
