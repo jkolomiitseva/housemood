@@ -17,10 +17,10 @@ import { useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { HouseVibes } from '@/components/house-vibes';
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
-import { VibeSheet } from '@/components/vibe-sheet';
+import { HouseVibes } from '@/components/house/house-vibes';
+import { ThemedText } from '@/components/ui/themed-text';
+import { ThemedView } from '@/components/ui/themed-view';
+import { VibeSheet } from '@/components/house/vibe-sheet';
 import { Spacing } from '@/constants/theme';
 import { type Chore, useChores } from '@/hooks/use-chores';
 import { useHousehold } from '@/hooks/use-household';

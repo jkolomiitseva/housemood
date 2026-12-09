@@ -15,7 +15,7 @@ import { useCallback, useEffect, useId, useState } from 'react';
 
 import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
-import type { Note } from '@/components/video-note-camera';
+import type { Note } from '@/components/chat/video-note-camera';
 import type { Voice } from '@/hooks/use-voice-recorder';
 import { deletePhoto, MAX_BYTES, type Media, uploadFile, videoThumb } from '@/lib/photos';
 import { supabase } from '@/lib/supabase';

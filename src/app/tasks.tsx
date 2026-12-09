@@ -6,6 +6,7 @@
   latest 3 until "Show all". Tap a done row: Needs doing again (anyone, puts
   a fresh copy on the list, the done one keeps its points in history),
   See history, or Undo (only whoever did it, for a wrong tap).
+  Repeating chores say "↻ Daily" and come back by themselves once done.
   Swipe a to-do chore right = done, a long swipe left = delete (like Reminders).
   Every delete shows "Deleted Dishes · Undo" for 4 seconds before it's really gone.
   Tap a chore anywhere to mark it done (tap again to undo; only the person
@@ -20,19 +21,19 @@ import { useEffect, useState } from 'react';
 import { FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { ActionSheet, type SheetSpec, Toast, type ToastSpec } from '@/components/action-sheet';
-import { ChoreSheet } from '@/components/chore-sheet';
-import { SegmentedControl } from '@/components/segmented-control';
-import { ShoppingList } from '@/components/shopping-list';
-import { SwipeRow } from '@/components/swipe-row';
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
+import { ActionSheet, type SheetSpec, Toast, type ToastSpec } from '@/components/ui/action-sheet';
+import { ChoreSheet, repeatLabel } from '@/components/tasks/chore-sheet';
+import { SegmentedControl } from '@/components/ui/segmented-control';
+import { ShoppingList } from '@/components/tasks/shopping-list';
+import { SwipeRow } from '@/components/tasks/swipe-row';
+import { ThemedText } from '@/components/ui/themed-text';
+import { ThemedView } from '@/components/ui/themed-view';
 import { Fonts, Spacing } from '@/constants/theme';
 import { type Chore, useChores } from '@/hooks/use-chores';
 import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
 import { useUndoDelete } from '@/hooks/use-undo-delete';
-import { friendlyDue, isOverdue, timeAgo } from '@/lib/dates';
+import { daysFromToday, friendlyDue, isOverdue, timeAgo, toDateString } from '@/lib/dates';
 import { suggestAssignee } from '@/lib/fairness';
 
 // the list is the to-do chores, then one "Done this week" header, then (if open) the done ones
@@ -112,7 +113,17 @@ export default function TasksScreen() {
   // 4. tap a chore = done (a little pill says it worked; points stay hidden)
   function tapChore(chore: Chore) {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); // a happy little buzz
-    setToast({ text: `✓ ${chore.title} done. Nice!`, key: Date.now() });
+    // repeating: say when it comes back (same rule as the database, partZ4.sql)
+    let next = '';
+    if (chore.repeat_days && !chore.done_at) {
+      const today = daysFromToday(0);
+      const from = chore.due_date && chore.due_date > today ? chore.due_date : today;
+      const d = new Date(`${from}T12:00:00`);
+      d.setDate(d.getDate() + chore.repeat_days);
+      const when = friendlyDue(toDateString(d));
+      next = when === 'Tomorrow' ? ' Back tomorrow.' : ` Back ${when}.`;
+    }
+    setToast({ text: `✓ ${chore.title} done. Nice!${next}`, key: Date.now() });
     toggleDone(chore);
   }
 
@@ -138,6 +149,7 @@ export default function TasksScreen() {
                     urgency: c.urgency,
                     due_date: null,
                     points: c.points,
+                    repeat_days: c.repeat_days,
                   });
                   setToast({
                     text: error ? "Couldn't add it. Try again?" : `${c.title} is back on the list`,
@@ -253,7 +265,9 @@ export default function TasksScreen() {
     const due = item.due_date ? friendlyDue(item.due_date) : null;
     const details = done
       ? `Done by ${nameOf(item.done_by)}`
-      : [nameOf(item.assigned_to), due].filter(Boolean).join(' · ');
+      : [nameOf(item.assigned_to), due, item.repeat_days && `↻ ${repeatLabel(item.repeat_days)}`]
+          .filter(Boolean)
+          .join(' · ');
 
     // swipe right = done, swipe left = delete (like Reminders)
     return (
