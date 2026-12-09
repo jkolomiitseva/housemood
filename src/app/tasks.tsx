@@ -7,7 +7,8 @@
   a fresh copy on the list, the done one keeps its points in history),
   See history, or Undo (only whoever did it, for a wrong tap).
   Repeating chores say "↻ Daily" and come back by themselves once done.
-  Swipe a to-do chore right = done, a long swipe left = delete (like Reminders).
+  Swipe a to-do chore right = done; swipe left shows Nudge (someone else's
+  overdue chore), Tomorrow and Delete, like Mail.
   Every delete shows "Deleted Dishes · Undo" for 4 seconds before it's really gone.
   Tap a chore anywhere to mark it done (tap again to undo; only the person
   who finished it can), the pencil to edit it, long-press for Edit/Delete,
@@ -22,18 +23,20 @@ import { FlatList, Pressable, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { ActionSheet, type SheetSpec, Toast, type ToastSpec } from '@/components/ui/action-sheet';
-import { ChoreSheet, repeatLabel } from '@/components/tasks/chore-sheet';
+import { ChoreSheet } from '@/components/tasks/chore-sheet';
 import { SegmentedControl } from '@/components/ui/segmented-control';
 import { ShoppingList } from '@/components/tasks/shopping-list';
 import { SwipeRow } from '@/components/tasks/swipe-row';
 import { ThemedText } from '@/components/ui/themed-text';
 import { ThemedView } from '@/components/ui/themed-view';
 import { Fonts, Spacing } from '@/constants/theme';
-import { type Chore, useChores } from '@/hooks/use-chores';
+import { type Chore, isAway, useChores } from '@/hooks/use-chores';
 import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
 import { useUndoDelete } from '@/hooks/use-undo-delete';
-import { daysFromToday, friendlyDue, isOverdue, timeAgo, toDateString } from '@/lib/dates';
+import { daysFromToday, friendlyDue, isOverdue, timeAgo } from '@/lib/dates';
+import { nudgeLine } from '@/lib/nudges';
+import { nextDue, repeatLabel } from '@/lib/repeat';
 import { suggestAssignee } from '@/lib/fairness';
 
 // the list is the to-do chores, then one "Done this week" header, then (if open) the done ones
@@ -50,8 +53,18 @@ const DONE_PREVIEW = 3; // how many done chores show before "Show all"
 
 export default function TasksScreen() {
   const theme = useTheme();
-  const { chores, roommates, loading, reload, addChore, updateChore, toggleDone, deleteChore } =
-    useChores();
+  const {
+    chores,
+    roommates,
+    loading,
+    reload,
+    addChore,
+    updateChore,
+    toggleDone,
+    moveTo,
+    nudge,
+    deleteChore,
+  } = useChores();
   // the sheet is open when this isn't null: 'new' = adding, a Chore = editing that one
   const [sheet, setSheet] = useState<'new' | Chore | null>(null);
   const editing = sheet !== null && sheet !== 'new' ? sheet : null;
@@ -94,12 +107,18 @@ export default function TasksScreen() {
     setRefreshing(false);
   }
 
-  // 3. long-press -> our own sheet: Edit or Delete
+  // 3. long-press -> our own sheet: Edit, Tomorrow, Nudge, Delete
   function openMenu(chore: Chore) {
     setMenu({
       title: chore.title,
       options: [
         { label: 'Edit', icon: 'pencil', run: () => setSheet(chore) },
+        ...(chore.due_date !== daysFromToday(1)
+          ? [{ label: 'Move to tomorrow', icon: 'arrow.right.circle' as const, run: () => moveToTomorrow(chore) }]
+          : []),
+        ...(canNudge(chore)
+          ? [{ label: `Nudge ${nameOf(chore.assigned_to)}`, icon: 'hand.wave' as const, run: () => sendNudge(chore) }]
+          : []),
         {
           label: 'Delete for everyone',
           icon: 'trash',
@@ -110,17 +129,42 @@ export default function TasksScreen() {
     });
   }
 
+  // 3b. not today: due tomorrow instead (a toast says so)
+  async function moveToTomorrow(chore: Chore) {
+    const error = await moveTo(chore, daysFromToday(1));
+    setToast({
+      text: error ? "Couldn't move it. Try again?" : `${chore.title} moved to tomorrow`,
+      key: Date.now(),
+    });
+  }
+
+  // 3c. nudge: someone else's chore that's overdue, once a day
+  const canNudge = (c: Chore) =>
+    !c.done_at &&
+    !!c.assigned_to &&
+    c.assigned_to !== myId &&
+    !!c.due_date &&
+    isOverdue(c.due_date) &&
+    (!c.nudged_at || Date.now() - new Date(c.nudged_at).getTime() > 24 * 60 * 60 * 1000);
+
+  async function sendNudge(chore: Chore) {
+    const name = nameOf(chore.assigned_to);
+    const error = await nudge(chore, nudgeLine(name, chore.title));
+    setToast({
+      text: error ? "Couldn't nudge right now. Try again later?" : `Nudged ${name} in the chat 👋`,
+      key: Date.now(),
+    });
+  }
+
   // 4. tap a chore = done (a little pill says it worked; points stay hidden)
   function tapChore(chore: Chore) {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); // a happy little buzz
-    // repeating: say when it comes back (same rule as the database, partZ4.sql)
+    // repeating: say when it comes back (same rule as the database, partZ5.sql)
     let next = '';
-    if (chore.repeat_days && !chore.done_at) {
-      const today = daysFromToday(0);
-      const from = chore.due_date && chore.due_date > today ? chore.due_date : today;
-      const d = new Date(`${from}T12:00:00`);
-      d.setDate(d.getDate() + chore.repeat_days);
-      const when = friendlyDue(toDateString(d));
+    if (chore.repeat_every && !chore.done_at) {
+      const when = friendlyDue(
+        nextDue({ every: chore.repeat_every, unit: chore.repeat_unit }, chore.due_date),
+      );
       next = when === 'Tomorrow' ? ' Back tomorrow.' : ` Back ${when}.`;
     }
     setToast({ text: `✓ ${chore.title} done. Nice!${next}`, key: Date.now() });
@@ -149,7 +193,9 @@ export default function TasksScreen() {
                     urgency: c.urgency,
                     due_date: null,
                     points: c.points,
-                    repeat_days: c.repeat_days,
+                    repeat_every: c.repeat_every,
+                    repeat_unit: c.repeat_unit,
+                    take_turns: c.take_turns,
                   });
                   setToast({
                     text: error ? "Couldn't add it. Try again?" : `${c.title} is back on the list`,
@@ -265,15 +311,29 @@ export default function TasksScreen() {
     const due = item.due_date ? friendlyDue(item.due_date) : null;
     const details = done
       ? `Done by ${nameOf(item.done_by)}`
-      : [nameOf(item.assigned_to), due, item.repeat_days && `↻ ${repeatLabel(item.repeat_days)}`]
+      : [
+          nameOf(item.assigned_to) + (isAway(roommates.find((r) => r.user_id === item.assigned_to)) ? ' (away)' : ''),
+          due,
+          item.repeat_every &&
+            `↻ ${repeatLabel({ every: item.repeat_every, unit: item.repeat_unit })}` +
+              (item.take_turns ? ', turns' : ''),
+        ]
           .filter(Boolean)
           .join(' · ');
 
-    // swipe right = done, swipe left = delete (like Reminders)
+    // swipe right = done; swipe left shows [Nudge] [Tomorrow] [Delete] (like Mail)
     return (
       <SwipeRow
         onDone={() => tapChore(item)}
-        onDelete={() => removeChore(item)}>
+        buttons={[
+          ...(canNudge(item)
+            ? [{ label: 'Nudge', icon: 'hand.wave' as const, color: theme.textSecondary, onPress: () => sendNudge(item) }]
+            : []),
+          ...(item.due_date !== daysFromToday(1)
+            ? [{ label: 'Tomorrow', icon: 'arrow.right.circle' as const, color: theme.accent, onPress: () => moveToTomorrow(item) }]
+            : []),
+          { label: 'Delete', icon: 'trash' as const, color: theme.danger, onPress: () => removeChore(item) },
+        ]}>
       <Pressable
         onPress={() => tapChore(item)}
         onLongPress={() => openMenu(item)}
@@ -348,7 +408,10 @@ export default function TasksScreen() {
         />
 
         {tab === 'shopping' ? (
-          <ShoppingList nameOf={nameOf} memberIds={roommates.map((r) => r.user_id)} />
+          <ShoppingList
+            nameOf={nameOf}
+            memberIds={roommates.filter((r) => !isAway(r)).map((r) => r.user_id)}
+          />
         ) : (
           <FlatList
             data={items}
@@ -387,9 +450,10 @@ export default function TasksScreen() {
           const chore = chores.find((c) => c.id === id);
           if (chore) removeChore(chore);
         }}
+        // nobody away gets suggested
         suggestion={suggestAssignee(
           chores,
-          roommates.map((r) => r.user_id),
+          roommates.filter((r) => !isAway(r)).map((r) => r.user_id),
         )}
       />
     </ThemedView>

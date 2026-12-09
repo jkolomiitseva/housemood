@@ -1578,3 +1578,173 @@ $$;
 create trigger chores_undo_next
   before update of done_at on public.chores
   for each row execute function public.chores_undo_next();
+
+-- ============================================================
+-- HOUSEMOOD DATABASE, PART Z5: chores, round 2
+-- ============================================================
+-- 1. repeat any way you like: every N days, weeks or months
+-- 2. take turns: a repeating chore goes to the next roommate each time
+-- 3. away mode: "I'm away until Sunday" (skipped for turns + suggestions)
+-- 4. a friendly nudge for an overdue chore (once a day per chore)
+-- 5. a short note on shopping items ("2x", "oat")
+
+-- 1. every N days / weeks / months
+alter table public.chores rename column repeat_days to repeat_every;
+alter table public.chores drop constraint if exists chores_repeat_days_check;
+alter table public.chores
+  add column repeat_unit text not null default 'day' check (repeat_unit in ('day', 'week', 'month')),
+  add column take_turns boolean not null default false,
+  add column nudged_at timestamptz,
+  add constraint chores_repeat_every_check check (repeat_every between 1 and 99);
+
+-- old weekly ones become "every 1 week", old 2-weekly "every 2 weeks"
+update public.chores set repeat_every = repeat_every / 7, repeat_unit = 'week'
+where repeat_every in (7, 14);
+
+-- 3. away mode lives on your membership (empty = home)
+alter table public.household_members add column away_until date;
+
+-- the roommates list now says who's away, and when they joined (turn order)
+drop function if exists public.household_roommates();
+create function public.household_roommates()
+returns table (user_id uuid, display_name text, away_until date, joined_at timestamptz)
+language sql
+security definer set search_path = ''
+stable
+as $$
+  select m.user_id, p.display_name, m.away_until, m.joined_at
+  from public.household_members m
+  join public.profiles p on p.id = m.user_id
+  where m.household_id in (
+    select household_id from public.household_members where user_id = auth.uid()
+  )
+  order by p.display_name;
+$$;
+
+-- go away (a date) or come back (null). Releasing hands my open chores
+-- that are due while I'm gone to "anyone", so nothing waits on me.
+create or replace function public.set_away(until date, release boolean default true)
+returns void
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  hid uuid;
+begin
+  select household_id into hid from household_members where user_id = auth.uid() limit 1;
+  if hid is null then raise exception 'not in a house'; end if;
+  if until is not null and (until < current_date or until > current_date + 90) then
+    raise exception 'pick a date in the next 3 months';
+  end if;
+
+  update household_members set away_until = until
+  where household_id = hid and user_id = auth.uid();
+
+  if until is not null and release then
+    update chores set assigned_to = null
+    where household_id = hid and assigned_to = auth.uid() and done_at is null
+      and (due_date is null or due_date <= until);
+  end if;
+end;
+$$;
+
+-- is this person home on that day?
+create or replace function public.is_home(hid uuid, uid uuid, on_day date)
+returns boolean
+language sql
+security definer set search_path = public
+stable
+as $$
+  select exists (
+    select 1 from household_members
+    where household_id = hid and user_id = uid
+      and (away_until is null or away_until < on_day)
+  );
+$$;
+
+-- 2. marked done -> the next one, N days/weeks/months later,
+--    for the same person, or (taking turns) the next roommate who's home
+create or replace function public.chores_make_next()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  done_day date := coalesce(new.done_on, (new.done_at at time zone 'utc')::date);
+  next_due date;
+  next_person uuid;
+  last_person uuid := coalesce(new.done_by, new.assigned_to);
+begin
+  if new.repeat_every is null or old.done_at is not null or new.done_at is null then
+    return new;
+  end if;
+
+  -- done early: count from the day it was due; done late: count from today
+  next_due := (greatest(coalesce(new.due_date, done_day), done_day)
+    + make_interval(
+        days   => case when new.repeat_unit = 'day'   then new.repeat_every else 0 end,
+        weeks  => case when new.repeat_unit = 'week'  then new.repeat_every else 0 end,
+        months => case when new.repeat_unit = 'month' then new.repeat_every else 0 end
+      ))::date;
+
+  if new.take_turns then
+    -- everyone home on the next due day, in the order they joined;
+    -- the one after whoever did it this time (wraps around to the start)
+    select m.user_id into next_person
+    from household_members m
+    where m.household_id = new.household_id
+      and (m.away_until is null or m.away_until < next_due)
+    order by
+      (m.joined_at <= coalesce((select joined_at from household_members
+         where household_id = new.household_id and user_id = last_person), now())) ,
+      m.joined_at
+    limit 1;
+  elsif new.assigned_to is not null
+    and public.is_home(new.household_id, new.assigned_to, next_due) then
+    next_person := new.assigned_to;
+  end if;
+
+  insert into public.chores
+    (household_id, title, description, assigned_to, urgency, due_date, points,
+     repeat_every, repeat_unit, take_turns, repeat_of, created_by)
+  values (
+    new.household_id, new.title, new.description, next_person, new.urgency, next_due,
+    new.points, new.repeat_every, new.repeat_unit, new.take_turns, new.id, new.created_by
+  )
+  on conflict do nothing;  -- already back on the list (someone added it by hand)
+  return new;
+end;
+$$;
+
+-- 4. nudge: posts a kind line in the chat from you, once a day per chore
+create or replace function public.nudge_chore(chore uuid, line text)
+returns void
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  c chores%rowtype;
+begin
+  select * into c from chores where id = chore;
+  if c.id is null or not is_household_member(c.household_id) then
+    raise exception 'not found';
+  end if;
+  if c.done_at is not null then raise exception 'already done'; end if;
+  if c.assigned_to is null or c.assigned_to = auth.uid() then
+    raise exception 'nobody to nudge';
+  end if;
+  if c.nudged_at > now() - interval '1 day' then
+    raise exception 'nudged already today';
+  end if;
+  if char_length(trim(line)) not between 1 and 200 then raise exception 'too long'; end if;
+
+  update chores set nudged_at = now() where id = chore;
+  -- an ordinary chat message from you, so they can reply to it
+  insert into messages (household_id, user_id, body)
+  values (c.household_id, auth.uid(), trim(line));
+end;
+$$;
+
+-- 5. a short note on a shopping item
+alter table public.shopping_items
+  add column note text not null default '' check (char_length(note) <= 40);

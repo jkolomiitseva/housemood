@@ -10,8 +10,10 @@
   New chore: under the title, small pills with the house's usual chores
   (titles that START with what you type, most-done first). One tap fills
   the title and last time's effort, and its history stays together.
-  Fields: title (required), note, who (or anyone), urgency, effort, when,
-  repeat (Daily, Weekly... the next one appears by itself once it's done).
+  Fields: title (required), note, who (or anyone), urgency, effort, when
+  (+ Custom opens a calendar), repeat (Daily, Weekly, Monthly, or Custom:
+  every N days/weeks/months) and Take turns (next one goes to the next
+  roommate). Roommates who are away say "· away".
   Points are hidden here, so nobody picks Big just for points:
     points = size (Quick 1, Medium 2, Big 3) + 1 bonus if it's Urgent.
   We guess the effort from the title as you type (effort-guess.ts) until you
@@ -28,21 +30,24 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   TextInput,
   View,
 } from 'react-native';
 
+import { Calendar } from '@/components/ui/calendar';
 import { Chip } from '@/components/ui/chip';
 import { ThemedText } from '@/components/ui/themed-text';
 import { ThemedView } from '@/components/ui/themed-view';
 import { Fonts, Spacing } from '@/constants/theme';
-import type { Chore, NewChore, Roommate, Urgency } from '@/hooks/use-chores';
+import { type Chore, isAway, type NewChore, type Roommate, type Urgency } from '@/hooks/use-chores';
 import { useHousehold } from '@/hooks/use-household';
 import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
 import { daysFromToday, friendlyDue, timeAgo } from '@/lib/dates';
 import { supabase } from '@/lib/supabase';
 import { guessPoints } from '@/lib/effort-guess';
+import { type Repeat, repeatLabel, repeatPresets, type RepeatUnit, sameRepeat } from '@/lib/repeat';
 
 type Props = {
   visible: boolean;
@@ -62,19 +67,6 @@ const dueOptions: { label: string; days: number | null }[] = [
   { label: 'In 3 days', days: 3 },
   { label: 'Next week', days: 7 },
 ];
-
-// repeat choices: label + days between (null = just once)
-export const repeatOptions: { label: string; days: number | null }[] = [
-  { label: 'Never', days: null },
-  { label: 'Daily', days: 1 },
-  { label: 'Every 2 days', days: 2 },
-  { label: 'Weekly', days: 7 },
-  { label: 'Every 2 weeks', days: 14 },
-];
-
-// "Daily", "Every 2 days"... for a row or the history
-export const repeatLabel = (days: number) =>
-  repeatOptions.find((o) => o.days === days)?.label ?? `Every ${days} days`;
 
 // hidden points: the size, plus 1 for urgent chores (someone jumped on it fast)
 const URGENT_BONUS = 1;
@@ -109,7 +101,15 @@ export function ChoreSheet({
   const [assignedTo, setAssignedTo] = useState<string | null>(chore?.assigned_to ?? null);
   const [urgency, setUrgency] = useState<Urgency>(chore?.urgency ?? 'normal');
   const [dueDate, setDueDate] = useState<string | null>(chore?.due_date ?? null);
-  const [repeat, setRepeat] = useState<number | null>(chore?.repeat_days ?? null);
+  const [repeat, setRepeat] = useState<Repeat | null>(
+    chore?.repeat_every ? { every: chore.repeat_every, unit: chore.repeat_unit } : null,
+  );
+  const [takeTurns, setTakeTurns] = useState(chore?.take_turns ?? false);
+  // the stepper ("Every 3 days") shows for anything that isn't a quick pick
+  const [customRepeat, setCustomRepeat] = useState(
+    !!repeat && !repeatPresets.some((p) => sameRepeat(p.repeat, repeat)),
+  );
+  const [pickDay, setPickDay] = useState(false); // the "+ Custom" calendar is open
   // the size (1-3). A saved chore's points include the urgent bonus, so take it off again
   const [points, setPoints] = useState(
     chore ? Math.min(3, Math.max(1, chore.points - (chore.urgency === 'urgent' ? URGENT_BONUS : 0))) : 1,
@@ -210,7 +210,9 @@ export function ChoreSheet({
       urgency,
       due_date: dueDate,
       points: pointsFor(points, urgency),
-      repeat_days: repeat,
+      repeat_every: repeat?.every ?? null,
+      repeat_unit: repeat?.unit ?? 'day',
+      take_turns: !!repeat && takeTurns,
     });
     setBusy(false);
     // 23505 = the database's no-doubles rule (partZ3.sql)
@@ -228,6 +230,9 @@ export function ChoreSheet({
       setUrgency('normal');
       setDueDate(null);
       setRepeat(null);
+      setTakeTurns(false);
+      setCustomRepeat(false);
+      setPickDay(false);
       setPoints(1);
       setPickedSize(false);
       setGuessed(false);
@@ -374,7 +379,8 @@ export function ChoreSheet({
                 key={r.user_id}
                 label={
                   (r.user_id === suggestion?.userId ? '✨ ' : '') +
-                  (r.display_name.split(' ')[0] || 'Roommate')
+                  (r.display_name.split(' ')[0] || 'Roommate') +
+                  (isAway(r) ? ' · away' : '')
                 }
                 selected={assignedTo === r.user_id}
                 onPress={() => setAssignedTo(r.user_id)}
@@ -444,37 +450,116 @@ export function ChoreSheet({
                 <Chip
                   key={o.label}
                   label={o.label}
-                  selected={dueDate === value}
-                  onPress={() => setDueDate(value)}
+                  selected={dueDate === value && !pickDay}
+                  onPress={() => {
+                    setDueDate(value);
+                    setPickDay(false);
+                  }}
                 />
               );
             })}
-            {customDue && dueDate && (
-              <Chip label={friendlyDue(dueDate)} selected onPress={() => {}} />
-            )}
+            {/* + Custom opens a calendar; once picked it shows the day ("Fri, Dec 12") */}
+            <Chip
+              label={customDue && dueDate ? friendlyDue(dueDate) : '+ Custom'}
+              selected={pickDay || customDue}
+              onPress={() => setPickDay(!pickDay)}
+            />
           </View>
+          {pickDay && (
+            <Calendar
+              value={dueDate}
+              // an old date stays pickable when editing an overdue chore
+              min={dueDate && dueDate < daysFromToday(0) ? dueDate : undefined}
+              onChange={(day) => {
+                setDueDate(day);
+                setPickDay(false);
+              }}
+            />
+          )}
 
           <ThemedText type="smallBold" themeColor="textSecondary">
             REPEAT
           </ThemedText>
           <View style={styles.chips}>
-            {repeatOptions.map((o) => (
+            {repeatPresets.map((o) => (
               <Chip
                 key={o.label}
                 label={o.label}
-                selected={repeat === o.days}
+                selected={!customRepeat && sameRepeat(repeat, o.repeat)}
                 onPress={() => {
-                  setRepeat(o.days);
+                  setRepeat(o.repeat);
+                  setCustomRepeat(false);
                   // repeating needs a start: no date yet = today
-                  if (o.days !== null && dueDate === null) setDueDate(daysFromToday(0));
+                  if (o.repeat && dueDate === null) setDueDate(daysFromToday(0));
                 }}
               />
             ))}
+            <Chip
+              label="Custom…"
+              selected={customRepeat}
+              onPress={() => {
+                setCustomRepeat(true);
+                setRepeat(repeat ?? { every: 3, unit: 'day' });
+                if (dueDate === null) setDueDate(daysFromToday(0));
+              }}
+            />
           </View>
+
+          {/* custom: Every [–] 3 [+]  Days / Weeks / Months */}
+          {customRepeat && repeat && (
+            <View style={[styles.stepperCard, { backgroundColor: theme.backgroundElement }]}>
+              <ThemedText style={styles.rounded}>Every</ThemedText>
+              <Pressable
+                onPress={() => setRepeat({ ...repeat, every: Math.max(1, repeat.every - 1) })}
+                hitSlop={8}
+                accessibilityLabel="Fewer"
+                style={[styles.stepButton, { backgroundColor: theme.backgroundSelected }]}>
+                <SymbolView name="minus" size={13} weight="bold" tintColor={theme.text} />
+              </Pressable>
+              <ThemedText style={styles.stepNumber}>{repeat.every}</ThemedText>
+              <Pressable
+                onPress={() => setRepeat({ ...repeat, every: Math.min(99, repeat.every + 1) })}
+                hitSlop={8}
+                accessibilityLabel="More"
+                style={[styles.stepButton, { backgroundColor: theme.backgroundSelected }]}>
+                <SymbolView name="plus" size={13} weight="bold" tintColor={theme.text} />
+              </Pressable>
+              <View style={styles.units}>
+                {(['day', 'week', 'month'] as RepeatUnit[]).map((u) => (
+                  <Chip
+                    key={u}
+                    label={`${u[0].toUpperCase()}${u.slice(1)}${repeat.every === 1 ? '' : 's'}`}
+                    selected={repeat.unit === u}
+                    onPress={() => setRepeat({ ...repeat, unit: u })}
+                  />
+                ))}
+              </View>
+            </View>
+          )}
+
           {repeat !== null && (
-            <ThemedText type="small" themeColor="textSecondary">
-              When it's done, the next one goes on the list by itself.
-            </ThemedText>
+            <>
+              {/* take turns: the next one goes to the next roommate (skips anyone away) */}
+              {roommates.length > 1 && (
+                <View style={[styles.turnsRow, { backgroundColor: theme.backgroundElement }]}>
+                  <SymbolView name="arrow.triangle.2.circlepath" size={17} tintColor={theme.accent} />
+                  <View style={styles.flex}>
+                    <ThemedText>Take turns</ThemedText>
+                    <ThemedText type="small" themeColor="textSecondary">
+                      Each time it's done, the next roommate is up
+                    </ThemedText>
+                  </View>
+                  <Switch
+                    value={takeTurns}
+                    onValueChange={setTakeTurns}
+                    trackColor={{ true: theme.accent }}
+                  />
+                </View>
+              )}
+              <ThemedText type="small" themeColor="textSecondary">
+                {repeatLabel(repeat)}. When it's done, the next one goes on the list by itself.
+              </ThemedText>
+            </>
           )}
 
             </>
@@ -500,11 +585,11 @@ export function ChoreSheet({
                   color={theme.textSecondary}
                   text={chore.assigned_to ? `For ${firstName(chore.assigned_to)}` : 'For anyone'}
                 />
-                {chore.repeat_days && (
+                {chore.repeat_every && (
                   <HistoryLine
                     icon="repeat"
                     color={theme.textSecondary}
-                    text={`Repeats ${repeatLabel(chore.repeat_days).toLowerCase()}`}
+                    text={`Repeats ${repeatLabel({ every: chore.repeat_every, unit: chore.repeat_unit }).toLowerCase()}${chore.take_turns ? ', taking turns' : ''}`}
                   />
                 )}
                 {chore.done_at && (
@@ -637,6 +722,25 @@ const styles = StyleSheet.create({
     borderRadius: 14,
   },
   pillText: { fontWeight: 600, fontFamily: Fonts.rounded, flexShrink: 1 },
+  stepperCard: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: Spacing.two,
+    borderRadius: 20,
+    padding: Spacing.three,
+  },
+  stepButton: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
+  stepNumber: { minWidth: 28, textAlign: 'center', fontSize: 20, fontWeight: 800, fontFamily: Fonts.rounded },
+  units: { flexDirection: 'row', gap: 6, flexBasis: '100%', marginTop: 4 },
+  turnsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.three,
+    borderRadius: 20,
+    paddingHorizontal: Spacing.three,
+    paddingVertical: 12,
+  },
   deleteButton: {
     flexDirection: 'row',
     alignItems: 'center',

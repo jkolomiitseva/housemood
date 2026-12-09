@@ -21,6 +21,7 @@ export type ShoppingItem = {
   bought_at: string | null;
   bought_by: string | null;
   created_at: string;
+  note: string; // "2x", "oat" (empty = none)
 };
 
 const DAY = 24 * 60 * 60 * 1000; // one day in milliseconds
@@ -49,7 +50,7 @@ export function useShopping() {
     const [itemsRes, purchasesRes] = await Promise.all([
       supabase
         .from('shopping_items')
-        .select('id, name, bought_at, bought_by, created_at')
+        .select('id, name, bought_at, bought_by, created_at, note')
         .eq('household_id', householdId)
         // still needed, or bought in the last 7 days (for "Recently bought")
         .or(`bought_at.is.null,bought_at.gt.${new Date(Date.now() - 7 * DAY).toISOString()}`),
@@ -116,6 +117,13 @@ export function useShopping() {
     if (error) reload(); // didn't save, so put the screen back how it really is
   }
 
+  // 3b. a short note under the item ("2x", "oat")
+  async function setNote(item: ShoppingItem, note: string) {
+    setItems((list) => list.map((i) => (i.id === item.id ? { ...i, note } : i)));
+    const { error } = await supabase.from('shopping_items').update({ note }).eq('id', item.id);
+    if (error) reload();
+  }
+
   // 4. remove one item
   async function removeItem(id: string) {
     setItems((list) => list.filter((i) => i.id !== id));
@@ -129,6 +137,7 @@ export function useShopping() {
     reload,
     addItem,
     toggleBought,
+    setNote,
     removeItem,
   };
 }

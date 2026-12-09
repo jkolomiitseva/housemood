@@ -4,8 +4,9 @@
   - HouseholdContext passes the answer down to all screens ("context" =
     a value every screen inside can read, without passing props by hand).
   - useHousehold() is what screens call to read it: { household, loading, refresh }.
-    household = { id, name, invite_code, take_turns, role }, or null if you
-    haven't joined one yet. role = MY role there: owner, admin or member.
+    household = { id, name, invite_code, take_turns, role, away_until }, or
+    null if you haven't joined one yet. role = MY role there: owner, admin or
+    member. away_until = my Away mode (null = home).
     refresh() = ask again (after you create, join or leave a household).
   Security: the database only lets you see households you are a member of,
   so "give me households" automatically means "give me MY household".
@@ -21,6 +22,7 @@ export type Household = {
   invite_code: string;
   take_turns: boolean; // "take turns buying" on the shopping list
   role: Role; // my role in this house
+  away_until: string | null; // Away mode: I'm away until this day ("2026-12-13")
 };
 
 export function useHouseholdLoader(userId: string | undefined) {
@@ -38,9 +40,18 @@ export function useHouseholdLoader(userId: string | undefined) {
         .order('created_at')
         .limit(1)
         .maybeSingle(),
-      supabase.from('household_members').select('role').eq('user_id', userId).limit(1).maybeSingle(),
+      supabase
+        .from('household_members')
+        .select('role, away_until')
+        .eq('user_id', userId)
+        .limit(1)
+        .maybeSingle(),
     ]);
-    setHousehold(house.data ? { ...house.data, role: me.data?.role ?? 'member' } : null);
+    setHousehold(
+      house.data
+        ? { ...house.data, role: me.data?.role ?? 'member', away_until: me.data?.away_until ?? null }
+        : null,
+    );
     setCheckedFor(userId);
   }, [userId]);
 

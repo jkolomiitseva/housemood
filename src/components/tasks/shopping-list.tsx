@@ -11,7 +11,9 @@
     for the buyer, for a wrong tap.
   - Each thing shows up once: no 5 milks on the list, and no 3 milks in
     "Recently bought" (the database makes sure, see partX.sql).
-  - Swipe right = bought, a long swipe left = remove (with Undo for 4 seconds). Long-press removes too. No plain iPhone pop-ups, our own sheet.
+  - Swipe right = bought. Swipe left shows Note ("2x", "oat", shown next
+    to the name) and Remove (with Undo for 4 seconds). Long-press has the
+    same. No plain iPhone pop-ups, our own sheets.
   - The keyboard stays open for adding several things in a row; scroll the
     list or hit return on an empty box to close it.
 */
@@ -30,6 +32,7 @@ import {
 
 import { ActionSheet, type SheetSpec, Toast, type ToastSpec } from '@/components/ui/action-sheet';
 import { Chip } from '@/components/ui/chip';
+import { NoteSheet } from '@/components/tasks/note-sheet';
 import { SwipeRow } from '@/components/tasks/swipe-row';
 import { ThemedText } from '@/components/ui/themed-text';
 import { Spacing } from '@/constants/theme';
@@ -43,7 +46,7 @@ import { itemKey, usuals, whoseTurn } from '@/lib/shopping-turns';
 
 type Props = {
   nameOf: (userId: string | null) => string;
-  memberIds: string[]; // everyone in the household, for "whose turn"
+  memberIds: string[]; // everyone home right now, for "whose turn" (away people skip a turn)
 };
 
 export function ShoppingList({ nameOf, memberIds }: Props) {
@@ -51,7 +54,9 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
   const { session } = useSession();
   const myId = session?.user.id;
   const { household } = useHousehold();
-  const { items, purchases, loading, reload, addItem, toggleBought, removeItem } = useShopping();
+  const { items, purchases, loading, reload, addItem, toggleBought, setNote, removeItem } =
+    useShopping();
+  const [noteFor, setNoteFor] = useState<ShoppingItem | null>(null); // the note card is open
   const [text, setText] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [sheet, setSheet] = useState<SheetSpec | null>(null);
@@ -107,11 +112,14 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
     setRefreshing(false);
   }
 
-  // 5. long-press -> "Remove milk?"
+  // 5. long-press -> Add note / Remove
   function confirmRemove(item: ShoppingItem) {
     setSheet({
-      title: `Remove "${item.name}"?`,
+      title: item.name,
       options: [
+        ...(item.bought_at
+          ? []
+          : [{ label: item.note ? 'Edit note' : 'Add note', icon: 'note.text' as const, run: () => setNoteFor(item) }]),
         { label: 'Remove', icon: 'trash', destructive: true, run: () => remove(item) },
       ],
     });
@@ -144,12 +152,15 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
   function renderNeeded({ item }: { item: ShoppingItem }) {
     const info = whoseTurn(item.name, purchases, memberIds);
     const turns = household?.take_turns !== false;
-    // swipe right = bought, swipe left = remove
+    // swipe right = bought, swipe left shows [Note] [Remove]
     return (
       <SwipeRow
         onDone={() => toggleBought(item)}
         doneLabel="Bought"
-        onDelete={() => remove(item)}>
+        buttons={[
+          { label: 'Note', icon: 'note.text', color: theme.accent, onPress: () => setNoteFor(item) },
+          { label: 'Remove', icon: 'trash', color: theme.danger, onPress: () => remove(item) },
+        ]}>
       <Pressable
         onPress={() => {
           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -159,7 +170,12 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
         style={[styles.row, { backgroundColor: theme.backgroundElement }]}>
         <SymbolView name="circle" size={26} tintColor={theme.textSecondary} />
         <View style={styles.rowText}>
-          <ThemedText>{item.name}</ThemedText>
+          <ThemedText>
+            {item.name}
+            {item.note !== '' && (
+              <ThemedText themeColor="textSecondary"> · {item.note}</ThemedText>
+            )}
+          </ThemedText>
           {info && (
             <ThemedText type="small" themeColor="textSecondary">
               {turns && (
@@ -266,6 +282,11 @@ export function ShoppingList({ nameOf, memberIds }: Props) {
         ListFooterComponent={recentSection}
       />
       <ActionSheet spec={sheet} onClose={() => setSheet(null)} />
+      <NoteSheet
+        item={noteFor}
+        onSave={(note) => noteFor && setNote(noteFor, note)}
+        onClose={() => setNoteFor(null)}
+      />
       <Toast toast={toast} />
     </View>
   );

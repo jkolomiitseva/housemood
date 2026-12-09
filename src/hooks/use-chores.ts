@@ -4,8 +4,10 @@
   urgent first, soonest due first). Also gives the screen functions to add,
   edit, complete/un-complete and delete a chore, plus the list of roommates for
   the "who does it?" picker. A repeating chore puts its next one on the list
-  by itself when it's done (the database does that, see partZ4.sql). It also listens for live changes, so when a
-  roommate adds or completes a chore it shows up on your phone right away.
+  by itself when it's done (the database does that, see partZ5.sql), and
+  chores can be moved to another day or nudged (a kind line in the chat).
+  It also listens for live changes, so when a roommate adds or completes
+  a chore it shows up on your phone right away.
   Finished chores drop off the list after 7 days, and only the person who
   finished a chore can undo it. The database rules make sure you only ever
   see and change chores from your own household.
@@ -16,6 +18,7 @@ import { Alert } from 'react-native';
 import { useHousehold } from '@/hooks/use-household';
 import { daysFromToday } from '@/lib/dates';
 import { useSession } from '@/hooks/use-session';
+import { type RepeatUnit } from '@/lib/repeat';
 import { supabase } from '@/lib/supabase';
 
 export type Urgency = 'low' | 'normal' | 'urgent';
@@ -32,7 +35,10 @@ export type Chore = {
   done_by: string | null;
   created_by?: string; // who added it (for the chore's history)
   created_at?: string;
-  repeat_days: number | null; // 1, 2, 7 or 14 = comes back by itself after it's done
+  repeat_every: number | null; // repeats every N units (empty = once)
+  repeat_unit: RepeatUnit;
+  take_turns: boolean; // repeating: the next one goes to the next roommate
+  nudged_at: string | null;
 };
 
 export type NewChore = {
@@ -42,10 +48,21 @@ export type NewChore = {
   urgency: Urgency;
   due_date: string | null;
   points: number;
-  repeat_days?: number | null;
+  repeat_every?: number | null;
+  repeat_unit?: RepeatUnit;
+  take_turns?: boolean;
 };
 
-export type Roommate = { user_id: string; display_name: string };
+export type Roommate = {
+  user_id: string;
+  display_name: string;
+  away_until: string | null; // "2026-12-13" = away until then (Away mode)
+  joined_at: string;
+};
+
+// is this roommate away today?
+export const isAway = (r: Roommate | undefined) =>
+  !!r?.away_until && r.away_until >= daysFromToday(0);
 
 const DAY = 24 * 60 * 60 * 1000; // one day in milliseconds
 
@@ -81,7 +98,7 @@ export function useChores() {
       supabase
         .from('chores')
         .select(
-          'id, title, description, assigned_to, urgency, due_date, points, done_at, done_by, created_by, created_at, repeat_days',
+          'id, title, description, assigned_to, urgency, due_date, points, done_at, done_by, created_by, created_at, repeat_every, repeat_unit, take_turns, nudged_at',
         )
         .eq('household_id', householdId)
         // not done, or done in the last 7 days (older ones just stop showing)
@@ -146,7 +163,7 @@ export function useChores() {
     );
     const { error } = await supabase.from('chores').update(changes).eq('id', chore.id);
     // repeating chore: the database just put the next one on the list
-    if (!error && chore.repeat_days) reload();
+    if (!error && chore.repeat_every) reload();
     if (error) {
       reload(); // didn't save, so put the screen back how it really is
       // undoing it while the same chore is already back on the list: that open
@@ -158,11 +175,37 @@ export function useChores() {
     }
   }
 
+  // 3b. not today: push it to tomorrow (or any day)
+  async function moveTo(chore: Chore, day: string) {
+    setChores((list) => sortChores(list.map((c) => (c.id === chore.id ? { ...c, due_date: day } : c))));
+    const { error } = await supabase.from('chores').update({ due_date: day }).eq('id', chore.id);
+    if (error) reload();
+    return error;
+  }
+
+  // 3c. a kind reminder in the chat, once a day per chore (the database checks)
+  async function nudge(chore: Chore, line: string) {
+    const { error } = await supabase.rpc('nudge_chore', { chore: chore.id, line });
+    if (!error) reload();
+    return error;
+  }
+
   // 4. delete
   async function deleteChore(id: string) {
     setChores((list) => list.filter((c) => c.id !== id));
     await supabase.from('chores').delete().eq('id', id);
   }
 
-  return { chores, roommates, loading, reload, addChore, updateChore, toggleDone, deleteChore };
+  return {
+    chores,
+    roommates,
+    loading,
+    reload,
+    addChore,
+    updateChore,
+    toggleDone,
+    moveTo,
+    nudge,
+    deleteChore,
+  };
 }

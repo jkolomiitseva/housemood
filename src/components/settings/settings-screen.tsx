@@ -5,7 +5,8 @@
   your vibe live on the Profile screen.) The whole layout is there already.
   Rows marked "Soon" show a little message for now and get built one by one.
   - You: name, photo, email, phone, password (pages in settings/account.tsx)
-  - Your home, Look & feel, Heads-ups (notifications), Safety, Help
+  - Your home (name, take turns buying, Away mode, House history...),
+    Look & feel, Heads-ups (notifications), Safety, Help
   - Sign out, with our own "are you sure?" sheet (no plain iPhone pop-up)
 */
 import Constants from 'expo-constants';
@@ -15,6 +16,8 @@ import { Modal, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import Animated, { SlideInLeft, SlideInRight } from 'react-native-reanimated';
 
 import { ActionSheet, type SheetSpec, Toast } from '@/components/ui/action-sheet';
+import { AwayPage } from '@/components/settings/away';
+import { HistoryPage } from '@/components/settings/history';
 import { EmailPage, NamePage, PasswordPage, PhonePage } from '@/components/settings/account';
 import { DeleteHousePage, HouseNamePage } from '@/components/settings/home';
 import { ThemePage } from '@/components/settings/theme';
@@ -24,6 +27,7 @@ import { Fonts, Spacing, Themes } from '@/constants/theme';
 import { useHousehold } from '@/hooks/use-household';
 import { useTheme } from '@/hooks/use-theme';
 import { useAppearance } from '@/lib/appearance';
+import { daysFromToday, friendlyDue } from '@/lib/dates';
 import { supabase } from '@/lib/supabase';
 
 type Props = {
@@ -36,7 +40,17 @@ type Props = {
   startPage?: 'house'; // open straight on a page (Profile's house name pencil)
 };
 
-type Page = 'main' | 'name' | 'email' | 'password' | 'phone' | 'theme' | 'house' | 'deleteHouse';
+type Page =
+  | 'main'
+  | 'name'
+  | 'email'
+  | 'password'
+  | 'phone'
+  | 'theme'
+  | 'house'
+  | 'away'
+  | 'history'
+  | 'deleteHouse';
 
 // rows that line up after the 29px icon get a longer divider inset
 const ICON_INSET = Spacing.three + 32 + Spacing.three;
@@ -118,6 +132,8 @@ function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit
 
   // 3c. reset the invite code (owner and admins only), asks first
   const canManage = household?.role === 'owner' || household?.role === 'admin';
+  const awayUntil =
+    household?.away_until && household.away_until >= daysFromToday(0) ? household.away_until : null;
   function confirmReset() {
     if (!canManage) return say('Only the owner or an admin can reset the code');
     setSheet({
@@ -159,6 +175,8 @@ function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit
         {page === 'phone' && <PhonePage onBack={back} onDone={doneWith} />}
         {page === 'theme' && <ThemePage onBack={back} />}
         {page === 'house' && <HouseNamePage onBack={back} onDone={doneWith} />}
+        {page === 'away' && <AwayPage onBack={back} onDone={doneWith} />}
+        {page === 'history' && <HistoryPage onBack={back} />}
         {page === 'deleteHouse' && <DeleteHousePage onBack={back} onDeleted={onClose} />}
       </Animated.View>
     );
@@ -205,6 +223,15 @@ function Settings({ onClose, name, email, myId, onNameChanged, startPage }: Omit
             value={household?.take_turns ?? true}
             onChange={setTurns}
           />
+          <Divider inset={ICON_INSET} />
+          <Row
+            icon="airplane"
+            label="Away mode"
+            value={awayUntil ? `Until ${friendlyDue(awayUntil)}` : 'Off'}
+            onPress={() => setPage('away')}
+          />
+          <Divider inset={ICON_INSET} />
+          <Row icon="clock.fill" label="House history" onPress={() => setPage('history')} />
           <Divider inset={ICON_INSET} />
           <Row icon="trophy.fill" label="Weekly recap" soon onPress={soon('The weekly recap')} />
           <Divider inset={ICON_INSET} />

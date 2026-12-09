@@ -2,16 +2,16 @@
   SWIPE ROW: swipe a list row like in iPhone Mail and Reminders.
   - Swipe RIGHT -> green "Done" (or "Bought") behind it. Let go past the
     line and it happens, with a tiny tap (haptic).
-  - Swipe LEFT  -> red "Delete" behind it, but you have to pull much
-    further (a small swipe just springs back), so it can't happen by accident.
-    The screen then shows an Undo pill anyway.
-  Either side can be left out (no onDone = no right swipe).
+  - Swipe LEFT  -> the row stops open and shows buttons, like Mail:
+    e.g. [Tomorrow] [Delete] for a chore, [Note] [Remove] for shopping.
+    Nothing happens until you tap one, so a quick swipe can't delete things.
+    Tapping anywhere else (or swiping back) closes it.
   Used by to-do chores and the shopping list.
 */
 import * as Haptics from 'expo-haptics';
 import { type SFSymbol, SymbolView } from 'expo-symbols';
 import { type ReactNode, useRef } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Pressable, StyleSheet, View } from 'react-native';
 import Swipeable, { type SwipeableMethods } from 'react-native-gesture-handler/ReanimatedSwipeable';
 import Animated, { type SharedValue, interpolate, useAnimatedStyle } from 'react-native-reanimated';
 
@@ -19,46 +19,29 @@ import { ThemedText } from '@/components/ui/themed-text';
 import { Fonts } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 
+export type SwipeButton = { label: string; icon: SFSymbol; color: string; onPress: () => void };
+
 type Props = {
   children: ReactNode;
   onDone?: () => void;
   doneLabel?: string;
-  onDelete?: () => void;
+  buttons?: SwipeButton[]; // shown when you swipe left, right to left: the last one is on the edge
 };
 
-const ACTION_WIDTH = 92;
-const DELETE_WIDTH = 190; // delete needs a long pull, about 2/3 of the row
+const DONE_WIDTH = 92;
+const BUTTON_WIDTH = 78;
 
-// 1. what shows behind the row: a colored panel, icon + word, growing in as you drag
-function Action({
-  progress,
-  color,
-  icon,
-  label,
-  side,
-  width,
-}: {
-  progress: SharedValue<number>;
-  color: string;
-  icon: SFSymbol;
-  label: string;
-  side: 'left' | 'right';
-  width: number;
-}) {
+// 1. the green "Done" panel on the left, growing in as you drag
+function DonePanel({ progress, color, label }: { progress: SharedValue<number>; color: string; label: string }) {
   const style = useAnimatedStyle(() => ({
     opacity: interpolate(progress.value, [0, 0.4, 1], [0, 1, 1], 'clamp'),
     transform: [{ scale: interpolate(progress.value, [0, 1], [0.6, 1], 'clamp') }],
   }));
   return (
-    <View
-      style={[
-        styles.action,
-        { backgroundColor: color, width },
-        side === 'left' ? styles.leftAction : styles.rightAction,
-      ]}>
-      <Animated.View style={[styles.actionInner, style]}>
-        <SymbolView name={icon} size={20} tintColor="#fff" />
-        <ThemedText type="small" style={styles.actionText}>
+    <View style={[styles.done, { backgroundColor: color }]}>
+      <Animated.View style={[styles.inner, style]}>
+        <SymbolView name="checkmark" size={20} tintColor="#fff" />
+        <ThemedText type="small" style={styles.label}>
           {label}
         </ThemedText>
       </Animated.View>
@@ -66,7 +49,7 @@ function Action({
   );
 }
 
-export function SwipeRow({ children, onDone, doneLabel = 'Done', onDelete }: Props) {
+export function SwipeRow({ children, onDone, doneLabel = 'Done', buttons }: Props) {
   const theme = useTheme();
   const ref = useRef<SwipeableMethods>(null);
   // 2. how far the row moved (+ = to the right), so we know which side opened
@@ -76,8 +59,8 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', onDelete }: Pro
     <Swipeable
       ref={ref}
       friction={1.6}
-      leftThreshold={ACTION_WIDTH * 0.8}
-      rightThreshold={DELETE_WIDTH * 0.9}
+      leftThreshold={DONE_WIDTH * 0.8}
+      rightThreshold={BUTTON_WIDTH * 0.6}
       overshootLeft={false}
       overshootRight={false}
       containerStyle={styles.container}
@@ -85,43 +68,48 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', onDelete }: Pro
         onDone
           ? (progress, translation) => {
               moved.current = translation;
-              return (
-                <Action
-                  progress={progress}
-                  color={theme.success}
-                  icon="checkmark"
-                  label={doneLabel}
-                  side="left"
-                  width={ACTION_WIDTH}
-                />
-              );
+              return <DonePanel progress={progress} color={theme.success} label={doneLabel} />;
             }
           : undefined
       }
       renderRightActions={
-        onDelete
-          ? (progress, translation) => {
+        buttons?.length
+          ? (_progress, translation) => {
               moved.current = translation;
               return (
-                <Action
-                  progress={progress}
-                  color={theme.danger}
-                  icon="trash"
-                  label="Delete"
-                  side="right"
-                  width={DELETE_WIDTH}
-                />
+                <View style={styles.buttons}>
+                  {buttons.map((b) => (
+                    <Pressable
+                      key={b.label}
+                      accessibilityLabel={b.label}
+                      onPress={() => {
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                        ref.current?.close();
+                        b.onPress();
+                      }}
+                      style={({ pressed }) => [
+                        styles.button,
+                        { backgroundColor: b.color },
+                        pressed && styles.pressed,
+                      ]}>
+                      <SymbolView name={b.icon} size={19} tintColor="#fff" />
+                      <ThemedText type="small" style={styles.label}>
+                        {b.label}
+                      </ThemedText>
+                    </Pressable>
+                  ))}
+                </View>
               );
             }
           : undefined
       }
-      // 3. let go past the line: do it, tap, and slide back
+      // 3. swiped right past the line: done, tap, slide back.
+      //    Swiped left: stay open so you can pick a button.
       onSwipeableOpen={() => {
-        const toTheRight = (moved.current?.value ?? 0) > 0;
+        if ((moved.current?.value ?? 0) <= 0) return;
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
         ref.current?.close();
-        if (toTheRight) onDone?.();
-        else onDelete?.();
+        onDone?.();
       }}>
       {children}
     </Swipeable>
@@ -130,9 +118,10 @@ export function SwipeRow({ children, onDone, doneLabel = 'Done', onDelete }: Pro
 
 const styles = StyleSheet.create({
   container: { borderRadius: 16, overflow: 'hidden' },
-  action: { justifyContent: 'center' },
-  leftAction: { alignItems: 'flex-start', paddingLeft: 22 },
-  rightAction: { alignItems: 'flex-end', paddingRight: 22 },
-  actionInner: { alignItems: 'center', gap: 2 },
-  actionText: { color: '#fff', fontWeight: 700, fontFamily: Fonts.rounded, fontSize: 12 },
+  done: { width: DONE_WIDTH, justifyContent: 'center', alignItems: 'flex-start', paddingLeft: 22 },
+  inner: { alignItems: 'center', gap: 2 },
+  buttons: { flexDirection: 'row' },
+  button: { width: BUTTON_WIDTH, alignItems: 'center', justifyContent: 'center', gap: 2 },
+  label: { color: '#fff', fontWeight: 700, fontFamily: Fonts.rounded, fontSize: 12 },
+  pressed: { opacity: 0.75 },
 });
